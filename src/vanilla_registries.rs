@@ -2336,6 +2336,14 @@ pub fn vanilla_menu_name_to_777(name: &str) -> Option<i32> {
     lookup_name_i32(MENU_NAME_TO_777, name)
 }
 
+/// Resolve a `767` vanilla `minecraft:menu` numeric ID to its `"minecraft:<path>"` resource name.
+#[inline]
+pub fn vanilla_menu_767_name(menu_id: i32) -> Option<String> {
+    // `MENU_RUNS_767_TO_777` is 1:1 (`0..25 -> 0..25`).
+    let (name, _) = MENU_NAME_TO_777.iter().find(|&&(_, id)| id == menu_id)?;
+    Some(format!("minecraft:{name}"))
+}
+
 // ---------------------------------------------------------------------------
 // Mob effects (`minecraft:mob_effect`: 39 in 767, 40 in 777)
 // ---------------------------------------------------------------------------
@@ -6625,6 +6633,13 @@ fn with_runtime_registries<R>(f: impl FnOnce(&RuntimeRegistries777) -> R) -> Opt
 #[inline]
 fn runtime_name_to_777(registry: &str, path: &str) -> Option<i32> {
     with_runtime_registries(|rt| rt.by_registry.get(registry)?.get(path).copied()).flatten()
+}
+
+/// Look up a runtime `registries.json` protocol ID for `"minecraft:<path>"` in `registry`.
+#[inline]
+pub(crate) fn runtime_entry_name_to_777(registry: &str, raw_name: &str) -> Option<i32> {
+    let path = normalize_runtime_entry_path(registry, raw_name)?;
+    runtime_name_to_777(registry, path)
 }
 
 #[inline]

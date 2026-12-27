@@ -6,7 +6,10 @@
 //! calling `SynchedEntityData.defineId`) and Sunrise `26.3` (`sunrise-protocol/src/entity_data.rs`
 //! and `classes_generated.rs`).
 
-use crate::api::BridgeRegistry;
+use crate::api::{
+    BridgeRegistry, EntityMetadataAction, EntityMetadataContext, EntityMetadataEntry777,
+    SessionInfo,
+};
 use crate::diag;
 use crate::remap::RemapTable;
 use crate::translate::{item, particle, text};
@@ -396,15 +399,48 @@ pub fn translate_set_entity_data_767_to_777(
     )
 }
 
+fn emit_custom_entries(w: &mut Writer, entries: &[EntityMetadataEntry777]) {
+    for entry in entries {
+        if entry.index == END_OF_DATA || entry.serializer_id < 0 {
+            continue;
+        }
+        emit_entry_header(w, entry.index, entry.serializer_id);
+        w.bytes(&entry.value);
+    }
+}
+
 /// Translate `ClientboundSetEntityDataPacket` (`767` `0x58` -> `777` `101`).
 ///
-/// When `is_placeholder` is `true`, only validated base `Entity` indices (`0..=7`) are emitted;
-/// all entries `>= 8` and serializer mismatches are consumed and dropped safely.
+/// When `is_placeholder` is `true`, only validated base `Entity` indices (`0..=7`) are emitted
+/// by default; all entries `>= 8` and serializer mismatches are consumed and dropped safely unless
+/// an addon [`crate::api::EntityMetadataTranslator`] hook emits a replacement.
 /// Always terminates the emitted entry list with `0xFF`.
+#[cfg(test)]
 pub fn translate_set_entity_data_767_to_777_with_placeholder(
     payload: &[u8],
     entity_type_767: Option<i32>,
     is_placeholder: bool,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Vec<u8>> {
+    translate_set_entity_data_767_to_777_with_context(
+        payload,
+        entity_type_767,
+        is_placeholder,
+        None,
+        remap,
+        registry,
+    )
+}
+
+/// Translate `ClientboundSetEntityDataPacket` (`767` `0x58` -> `777` `101`) with session context,
+/// [`crate::api::EntityDataSerializerDecoder`] skippers/decoders, and
+/// [`crate::api::EntityMetadataTranslator`] hooks.
+pub fn translate_set_entity_data_767_to_777_with_context(
+    payload: &[u8],
+    entity_type_767: Option<i32>,
+    is_placeholder: bool,
+    session: Option<&SessionInfo>,
     remap: &RemapTable,
     registry: &BridgeRegistry,
 ) -> WireResult<Vec<u8>> {
@@ -413,6 +449,13 @@ pub fn translate_set_entity_data_767_to_777_with_placeholder(
 
     let entity_id = r.varint()?;
     w.varint(entity_id);
+
+    let has_meta_hooks = registry.has_entity_metadata_translators();
+    let entity_resource_id = if has_meta_hooks {
+        entity_type_767.and_then(|t| remap.entity_resource_name(t))
+    } else {
+        None
+    };
 
     loop {
         let index_767 = r.u8()?;
@@ -425,6 +468,36 @@ pub fn translate_set_entity_data_767_to_777_with_placeholder(
                 .entity_data_serializer_name(ser_767)
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("unknown:serializer_{ser_767}"));
+            if let Some(decoded) = registry.decode_entity_data_serializer(&ser_name, r.rest()) {
+                if decoded.consumed <= r.remaining() {
+                    let raw_value_767 = r.bytes(decoded.consumed)?;
+                    let mut entry_w = Writer::new();
+                    emit_custom_entries(&mut entry_w, &decoded.translated);
+                    if has_meta_hooks {
+                        let ctx = EntityMetadataContext {
+                            entity_resource_id: entity_resource_id.as_deref(),
+                            entity_id,
+                            entity_type_767,
+                            is_placeholder,
+                            index_767,
+                            serializer_id_767: ser_767,
+                            serializer_name: Some(&ser_name),
+                            raw_value_767,
+                            session,
+                        };
+                        match registry.translate_entity_metadata(&ctx) {
+                            EntityMetadataAction::Default => w.bytes(&entry_w.data),
+                            EntityMetadataAction::Drop => {}
+                            EntityMetadataAction::Replace(entries) => {
+                                emit_custom_entries(&mut w, &entries);
+                            }
+                        }
+                    } else {
+                        w.bytes(&entry_w.data);
+                    }
+                    continue;
+                }
+            }
             diag::warn_once(
                 "unknown_entity_data_serializer",
                 &ser_name,
@@ -452,13 +525,18 @@ pub fn translate_set_entity_data_767_to_777_with_placeholder(
             classify_entry(entity_type_767, index_767, ser_767)
         };
 
+        let val_start = r.rest();
+        let mut entry_w = Writer::new();
+        let mut stop_after = false;
+        let mut handled_special = false;
+
         match action {
             EntryAction::PlayerMainHand => {
                 let arm_byte = r.i8()?;
-                emit_entry_header(&mut w, 15, ser_777::HUMANOID_ARM);
+                emit_entry_header(&mut entry_w, 15, ser_777::HUMANOID_ARM);
                 // Matches `sunrise-protocol::entity_data::humanoid_arm_id`: 1=right, else left(0).
-                w.varint(i32::from(arm_byte == 1));
-                continue;
+                entry_w.varint(i32::from(arm_byte == 1));
+                handled_special = true;
             }
             EntryAction::PlayerShoulderParrot { index_777 } => {
                 let tag = read_nbt_value(&mut r)?;
@@ -466,9 +544,9 @@ pub fn translate_set_entity_data_767_to_777_with_placeholder(
                     Some(variant) => variant + 1,
                     None => 0,
                 };
-                emit_entry_header(&mut w, index_777, ser_777::OPTIONAL_UNSIGNED_INT);
-                w.varint(encoded);
-                continue;
+                emit_entry_header(&mut entry_w, index_777, ser_777::OPTIONAL_UNSIGNED_INT);
+                entry_w.varint(encoded);
+                handled_special = true;
             }
             EntryAction::MooshroomType => {
                 let name = r.string(32767)?;
@@ -476,19 +554,19 @@ pub fn translate_set_entity_data_767_to_777_with_placeholder(
                     "brown" => 1,
                     _ => 0,
                 };
-                emit_entry_header(&mut w, 18, ser_777::INT);
-                w.varint(id);
-                continue;
+                emit_entry_header(&mut entry_w, 18, ser_777::INT);
+                entry_w.varint(id);
+                handled_special = true;
             }
             EntryAction::AngerTimeToEndTime { index_777 } => {
                 let remaining_ticks = r.varint()?;
                 // 777 stores absolute game time (`-1` when calm); drop positive ticks because
                 // this packet carries no world clock to convert relative duration into end time.
                 if remaining_ticks <= 0 {
-                    emit_entry_header(&mut w, index_777, ser_777::LONG);
-                    w.varlong(-1);
+                    emit_entry_header(&mut entry_w, index_777, ser_777::LONG);
+                    entry_w.varlong(-1);
                 }
-                continue;
+                handled_special = true;
             }
             EntryAction::MinecartDisplayBlock => {
                 let state_767 = r.varint()?;
@@ -497,225 +575,193 @@ pub fn translate_set_entity_data_767_to_777_with_placeholder(
                 } else {
                     0
                 };
-                emit_entry_header(&mut w, 11, ser_777::OPTIONAL_BLOCK_STATE);
-                w.varint(mapped);
-                continue;
+                emit_entry_header(&mut entry_w, 11, ser_777::OPTIONAL_BLOCK_STATE);
+                entry_w.varint(mapped);
+                handled_special = true;
             }
             EntryAction::Standard { .. } | EntryAction::Drop => {}
         }
 
-        let target = match (action, map_serializer_767_to_777(ser_767)) {
-            (EntryAction::Standard { index_777 }, Some(ser_777)) => Some((index_777, ser_777)),
-            _ => None,
-        };
+        if !handled_special {
+            let target = match (action, map_serializer_767_to_777(ser_767)) {
+                (EntryAction::Standard { index_777 }, Some(ser_777)) => Some((index_777, ser_777)),
+                _ => None,
+            };
 
-        match ser_767 {
-            ser_767::BYTE => {
-                let v = r.i8()?;
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.i8(v);
-                }
-            }
-            ser_767::INT
-            | ser_767::DIRECTION
-            | ser_767::OPTIONAL_UNSIGNED_INT
-            | ser_767::POSE
-            | ser_767::SNIFFER_STATE
-            | ser_767::ARMADILLO_STATE => {
-                let v = r.varint()?;
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.varint(v);
-                }
-            }
-            ser_767::CAT_VARIANT => {
-                let v = r.varint()?;
-                if let (Some((idx, ser)), Some(mapped)) = (target, remap.remap_cat_variant(v)) {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.varint(mapped);
-                }
-            }
-            ser_767::FROG_VARIANT => {
-                let v = r.varint()?;
-                if let (Some((idx, ser)), Some(mapped)) = (target, remap.remap_frog_variant(v)) {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.varint(mapped);
-                }
-            }
-            ser_767::LONG => {
-                let v = r.varlong()?;
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.varlong(v);
-                }
-            }
-            ser_767::FLOAT => {
-                let v = r.f32()?;
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.f32(v);
-                }
-            }
-            ser_767::STRING => {
-                let v = r.string(32767)?;
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.string(&v);
-                }
-            }
-            ser_767::COMPONENT => {
-                let mut tmp = Writer::new();
-                text::translate_text_component_767_to_777(&mut r, &mut tmp)?;
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.bytes(&tmp.data);
-                }
-            }
-            ser_767::OPTIONAL_COMPONENT => {
-                let mut tmp = Writer::new();
-                text::translate_optional_text_component_767_to_777(&mut r, &mut tmp)?;
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.bytes(&tmp.data);
-                }
-            }
-            ser_767::ITEM_STACK => {
-                let mut tmp = Writer::new();
-                let synced = item::translate_slot_767_to_777(&mut r, &mut tmp, remap, registry)?;
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.bytes(&tmp.data);
-                }
-                if !synced {
-                    // `translate_slot_767_to_777` drained the rest of the buffer to keep the
-                    // emitted slot valid; terminate cleanly with 0xFF.
-                    break;
-                }
-            }
-            ser_767::BOOLEAN => {
-                let v = r.bool()?;
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.bool(v);
-                }
-            }
-            ser_767::ROTATIONS | ser_767::VECTOR3 => {
-                let x = r.f32()?;
-                let y = r.f32()?;
-                let z = r.f32()?;
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.f32(x);
-                    w.f32(y);
-                    w.f32(z);
-                }
-            }
-            ser_767::QUATERNION => {
-                let x = r.f32()?;
-                let y = r.f32()?;
-                let z = r.f32()?;
-                let qw = r.f32()?;
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.f32(x);
-                    w.f32(y);
-                    w.f32(z);
-                    w.f32(qw);
-                }
-            }
-            ser_767::BLOCK_POS => {
-                let v = r.i64()?;
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.i64(v);
-                }
-            }
-            ser_767::OPTIONAL_BLOCK_POS => {
-                let present = r.bool()?;
-                let pos = if present { Some(r.i64()?) } else { None };
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.bool(present);
-                    if let Some(p) = pos {
-                        w.i64(p);
+            match ser_767 {
+                ser_767::BYTE => {
+                    let v = r.i8()?;
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.i8(v);
                     }
                 }
-            }
-            ser_767::OPTIONAL_UUID => {
-                let present = r.bool()?;
-                let uuid = if present { Some(r.uuid()?) } else { None };
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.bool(present);
-                    if let Some(u) = uuid {
-                        w.uuid(u);
+                ser_767::INT
+                | ser_767::DIRECTION
+                | ser_767::OPTIONAL_UNSIGNED_INT
+                | ser_767::POSE
+                | ser_767::SNIFFER_STATE
+                | ser_767::ARMADILLO_STATE => {
+                    let v = r.varint()?;
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.varint(v);
                     }
                 }
-            }
-            ser_767::BLOCK_STATE => {
-                let state_767 = r.varint()?;
-                let mapped = if state_767 >= 0 {
-                    remap.remap_block_state(state_767 as u32, registry) as i32
-                } else {
-                    state_767
-                };
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.varint(mapped);
-                }
-            }
-            ser_767::OPTIONAL_BLOCK_STATE => {
-                let state_767 = r.varint()?;
-                let mapped = if state_767 > 0 {
-                    remap.remap_block_state(state_767 as u32, registry) as i32
-                } else {
-                    0
-                };
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.varint(mapped);
-                }
-            }
-            ser_767::COMPOUND_TAG => {
-                // Non-shoulder CompoundTag serializer was removed in 777; consume and drop.
-                let _ = read_nbt_value(&mut r)?;
-            }
-            ser_767::PARTICLE => {
-                let mut tmp = Writer::new();
-                let synced = match particle::translate_particle_options_767_to_777(
-                    &mut r, &mut tmp, remap, registry,
-                ) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        diag::warn_once(
-                            "entity_data_particle_truncated",
-                            &format!("particle_{entity_id}"),
-                            &format!("SET_ENTITY_DATA truncated on entity {entity_id} due to unknown particle"),
-                        );
-                        break;
+                ser_767::CAT_VARIANT => {
+                    let v = r.varint()?;
+                    if let (Some((idx, ser)), Some(mapped)) = (target, remap.remap_cat_variant(v)) {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.varint(mapped);
                     }
-                };
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.bytes(&tmp.data);
                 }
-                if !synced || r.remaining() == 0 {
+                ser_767::FROG_VARIANT => {
+                    let v = r.varint()?;
+                    if let (Some((idx, ser)), Some(mapped)) = (target, remap.remap_frog_variant(v))
+                    {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.varint(mapped);
+                    }
+                }
+                ser_767::LONG => {
+                    let v = r.varlong()?;
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.varlong(v);
+                    }
+                }
+                ser_767::FLOAT => {
+                    let v = r.f32()?;
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.f32(v);
+                    }
+                }
+                ser_767::STRING => {
+                    let v = r.string(32767)?;
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.string(&v);
+                    }
+                }
+                ser_767::COMPONENT => {
+                    let mut tmp = Writer::new();
+                    text::translate_text_component_767_to_777(&mut r, &mut tmp)?;
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.bytes(&tmp.data);
+                    }
+                }
+                ser_767::OPTIONAL_COMPONENT => {
+                    let mut tmp = Writer::new();
+                    text::translate_optional_text_component_767_to_777(&mut r, &mut tmp)?;
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.bytes(&tmp.data);
+                    }
+                }
+                ser_767::ITEM_STACK => {
+                    let mut tmp = Writer::new();
+                    let synced = item::translate_slot_767_to_777(&mut r, &mut tmp, remap, registry)?;
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.bytes(&tmp.data);
+                    }
                     if !synced {
-                        diag::warn_once(
-                            "entity_data_particle_truncated",
-                            &format!("particle_item_{entity_id}"),
-                            &format!("SET_ENTITY_DATA truncated on entity {entity_id} due to unknown component in ITEM particle"),
-                        );
+                        // `translate_slot_767_to_777` drained the rest of the buffer to keep the
+                        // emitted slot valid; terminate cleanly with 0xFF.
+                        stop_after = true;
                     }
-                    break;
                 }
-            }
-            ser_767::PARTICLES => {
-                let count = r.count(r.remaining())?;
-                let mut chunks = Vec::with_capacity(count.min(64));
-                let mut stop_after = false;
-                for i in 0..count {
+                ser_767::BOOLEAN => {
+                    let v = r.bool()?;
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.bool(v);
+                    }
+                }
+                ser_767::ROTATIONS | ser_767::VECTOR3 => {
+                    let x = r.f32()?;
+                    let y = r.f32()?;
+                    let z = r.f32()?;
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.f32(x);
+                        entry_w.f32(y);
+                        entry_w.f32(z);
+                    }
+                }
+                ser_767::QUATERNION => {
+                    let x = r.f32()?;
+                    let y = r.f32()?;
+                    let z = r.f32()?;
+                    let qw = r.f32()?;
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.f32(x);
+                        entry_w.f32(y);
+                        entry_w.f32(z);
+                        entry_w.f32(qw);
+                    }
+                }
+                ser_767::BLOCK_POS => {
+                    let v = r.i64()?;
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.i64(v);
+                    }
+                }
+                ser_767::OPTIONAL_BLOCK_POS => {
+                    let present = r.bool()?;
+                    let pos = if present { Some(r.i64()?) } else { None };
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.bool(present);
+                        if let Some(p) = pos {
+                            entry_w.i64(p);
+                        }
+                    }
+                }
+                ser_767::OPTIONAL_UUID => {
+                    let present = r.bool()?;
+                    let uuid = if present { Some(r.uuid()?) } else { None };
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.bool(present);
+                        if let Some(u) = uuid {
+                            entry_w.uuid(u);
+                        }
+                    }
+                }
+                ser_767::BLOCK_STATE => {
+                    let state_767 = r.varint()?;
+                    let mapped = if state_767 >= 0 {
+                        remap.remap_block_state(state_767 as u32, registry) as i32
+                    } else {
+                        state_767
+                    };
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.varint(mapped);
+                    }
+                }
+                ser_767::OPTIONAL_BLOCK_STATE => {
+                    let state_767 = r.varint()?;
+                    let mapped = if state_767 > 0 {
+                        remap.remap_block_state(state_767 as u32, registry) as i32
+                    } else {
+                        0
+                    };
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.varint(mapped);
+                    }
+                }
+                ser_767::COMPOUND_TAG => {
+                    // Non-shoulder CompoundTag serializer was removed in 777; consume and drop.
+                    let _ = read_nbt_value(&mut r)?;
+                }
+                ser_767::PARTICLE => {
                     let mut tmp = Writer::new();
                     let synced = match particle::translate_particle_options_767_to_777(
                         &mut r, &mut tmp, remap, registry,
@@ -724,127 +770,210 @@ pub fn translate_set_entity_data_767_to_777_with_placeholder(
                         Err(_) => {
                             diag::warn_once(
                                 "entity_data_particle_truncated",
-                                &format!("particles_{entity_id}"),
-                                &format!("SET_ENTITY_DATA PARTICLES list truncated on entity {entity_id} due to unknown particle"),
+                                &format!("particle_{entity_id}"),
+                                &format!("SET_ENTITY_DATA truncated on entity {entity_id} due to unknown particle"),
+                            );
+                            break;
+                        }
+                    };
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.bytes(&tmp.data);
+                    }
+                    if !synced || r.remaining() == 0 {
+                        if !synced {
+                            diag::warn_once(
+                                "entity_data_particle_truncated",
+                                &format!("particle_item_{entity_id}"),
+                                &format!("SET_ENTITY_DATA truncated on entity {entity_id} due to unknown component in ITEM particle"),
+                            );
+                        }
+                        stop_after = true;
+                    }
+                }
+                ser_767::PARTICLES => {
+                    let count = r.count(r.remaining())?;
+                    let mut chunks = Vec::with_capacity(count.min(64));
+                    let mut particle_err = false;
+                    for i in 0..count {
+                        let mut tmp = Writer::new();
+                        let synced = match particle::translate_particle_options_767_to_777(
+                            &mut r, &mut tmp, remap, registry,
+                        ) {
+                            Ok(s) => s,
+                            Err(_) => {
+                                diag::warn_once(
+                                    "entity_data_particle_truncated",
+                                    &format!("particles_{entity_id}"),
+                                    &format!("SET_ENTITY_DATA PARTICLES list truncated on entity {entity_id} due to unknown particle"),
+                                );
+                                particle_err = true;
+                                break;
+                            }
+                        };
+                        chunks.push(tmp.data);
+                        if !synced {
+                            diag::warn_once(
+                                "entity_data_particle_truncated",
+                                &format!("particles_item_{entity_id}"),
+                                &format!("SET_ENTITY_DATA PARTICLES list truncated on entity {entity_id} due to unknown component in ITEM particle"),
                             );
                             stop_after = true;
                             break;
                         }
-                    };
-                    chunks.push(tmp.data);
-                    if !synced {
-                        diag::warn_once(
-                            "entity_data_particle_truncated",
-                            &format!("particles_item_{entity_id}"),
-                            &format!("SET_ENTITY_DATA PARTICLES list truncated on entity {entity_id} due to unknown component in ITEM particle"),
-                        );
-                        stop_after = true;
-                        break;
-                    }
-                    if r.remaining() == 0 {
-                        if i + 1 < count || target.is_some() {
-                            stop_after = true;
+                        if r.remaining() == 0 {
+                            if i + 1 < count || target.is_some() {
+                                stop_after = true;
+                            }
+                            break;
                         }
+                    }
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.varint(chunks.len() as i32);
+                        for chunk in chunks {
+                            entry_w.bytes(&chunk);
+                        }
+                    }
+                    if particle_err {
+                        w.bytes(&entry_w.data);
                         break;
                     }
                 }
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.varint(chunks.len() as i32);
-                    for chunk in chunks {
-                        w.bytes(&chunk);
-                    }
-                }
-                if stop_after {
-                    break;
-                }
-            }
-            ser_767::VILLAGER_DATA => {
-                let v_type = r.varint()?;
-                let profession = r.varint()?;
-                let level = r.varint()?;
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    // Resolve fallbacks through runtime registry (static defaults: plains = 2, none = 0).
-                    let mapped_type = remap.remap_villager_type(v_type).unwrap_or_else(|| {
-                        crate::vanilla_registries::vanilla_villager_type_name_to_777(
-                            "minecraft:plains",
-                        )
-                        .unwrap_or(2)
-                    });
-                    let mapped_prof = remap.remap_villager_profession(profession).unwrap_or_else(
-                        || {
-                            crate::vanilla_registries::vanilla_villager_profession_name_to_777(
-                                "minecraft:none",
-                            )
-                            .unwrap_or(0)
-                        },
-                    );
-                    w.varint(mapped_type);
-                    w.varint(mapped_prof);
-                    w.varint(level);
-                }
-            }
-            ser_767::WOLF_VARIANT => {
-                // 767 encodes `Holder<WolfVariant>` (0=inline, id+1=ref); 777 uses plain
-                // `holderRegistry` (0-based VarInt, no inline form).
-                let holder = r.varint()?;
-                if holder < 0 {
-                    return Err(WireError::LimitExceeded("negative wolf variant holder"));
-                }
-                if holder == 0 {
-                    skip_inline_wolf_variant_767(&mut r)?;
-                } else if let (Some((idx, ser)), Some(mapped)) =
-                    (target, remap.remap_wolf_variant(holder - 1))
-                {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.varint(mapped);
-                }
-            }
-            ser_767::OPTIONAL_GLOBAL_POS => {
-                let present = r.bool()?;
-                let val = if present {
-                    Some((r.string(32767)?, r.i64()?))
-                } else {
-                    None
-                };
-                if let Some((idx, ser)) = target {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.bool(present);
-                    if let Some((dim, pos)) = val {
-                        w.string(&dim);
-                        w.i64(pos);
-                    }
-                }
-            }
-            ser_767::PAINTING_VARIANT => {
-                // 767 inline `PaintingVariant` (`cjd.b`) has (width, height, asset_id).
-                // 777 inline `PaintingVariant` appends `title: Opt<Component>, author: Opt<Component>`.
-                let holder = r.varint()?;
-                if holder < 0 {
-                    return Err(WireError::LimitExceeded("negative painting variant holder"));
-                }
-                if holder == 0 {
-                    let width = r.varint()?;
-                    let height = r.varint()?;
-                    let asset_id = r.string(32767)?;
+                ser_767::VILLAGER_DATA => {
+                    let v_type = r.varint()?;
+                    let profession = r.varint()?;
+                    let level = r.varint()?;
                     if let Some((idx, ser)) = target {
-                        emit_entry_header(&mut w, idx, ser);
-                        w.varint(0);
-                        w.varint(width);
-                        w.varint(height);
-                        w.string(&asset_id);
-                        w.bool(false); // title absent
-                        w.bool(false); // author absent
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        // Resolve fallbacks through runtime registry (static defaults: plains = 2, none = 0).
+                        let mapped_type = remap.remap_villager_type(v_type).unwrap_or_else(|| {
+                            let key = remap
+                                .villager_type_resource_name(v_type)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("id_{v_type}"));
+                            diag::warn_once(
+                                "villager_data_fallback",
+                                &format!("type:{key}"),
+                                &format!(
+                                    "VILLAGER_DATA villager type '{key}' (wire id {v_type}) unmapped; falling back to minecraft:plains"
+                                ),
+                            );
+                            crate::vanilla_registries::vanilla_villager_type_name_to_777(
+                                "minecraft:plains",
+                            )
+                            .unwrap_or(2)
+                        });
+                        let mapped_prof =
+                            remap.remap_villager_profession(profession).unwrap_or_else(|| {
+                                let key = remap
+                                    .villager_profession_resource_name(profession)
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| format!("id_{profession}"));
+                                diag::warn_once(
+                                    "villager_data_fallback",
+                                    &format!("profession:{key}"),
+                                    &format!(
+                                        "VILLAGER_DATA villager profession '{key}' (wire id {profession}) unmapped; falling back to minecraft:none"
+                                    ),
+                                );
+                                crate::vanilla_registries::vanilla_villager_profession_name_to_777(
+                                    "minecraft:none",
+                                )
+                                .unwrap_or(0)
+                            });
+                        entry_w.varint(mapped_type);
+                        entry_w.varint(mapped_prof);
+                        entry_w.varint(level);
                     }
-                } else if let (Some((idx, ser)), Some(mapped)) =
-                    (target, remap.remap_painting_variant_holder(holder))
-                {
-                    emit_entry_header(&mut w, idx, ser);
-                    w.varint(mapped);
                 }
+                ser_767::WOLF_VARIANT => {
+                    // 767 encodes `Holder<WolfVariant>` (0=inline, id+1=ref); 777 uses plain
+                    // `holderRegistry` (0-based VarInt, no inline form).
+                    let holder = r.varint()?;
+                    if holder < 0 {
+                        return Err(WireError::LimitExceeded("negative wolf variant holder"));
+                    }
+                    if holder == 0 {
+                        skip_inline_wolf_variant_767(&mut r)?;
+                    } else if let (Some((idx, ser)), Some(mapped)) =
+                        (target, remap.remap_wolf_variant(holder - 1))
+                    {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.varint(mapped);
+                    }
+                }
+                ser_767::OPTIONAL_GLOBAL_POS => {
+                    let present = r.bool()?;
+                    let val = if present {
+                        Some((r.string(32767)?, r.i64()?))
+                    } else {
+                        None
+                    };
+                    if let Some((idx, ser)) = target {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.bool(present);
+                        if let Some((dim, pos)) = val {
+                            entry_w.string(&dim);
+                            entry_w.i64(pos);
+                        }
+                    }
+                }
+                ser_767::PAINTING_VARIANT => {
+                    // 767 inline `PaintingVariant` (`cjd.b`) has (width, height, asset_id).
+                    // 777 inline `PaintingVariant` appends `title: Opt<Component>, author: Opt<Component>`.
+                    let holder = r.varint()?;
+                    if holder < 0 {
+                        return Err(WireError::LimitExceeded("negative painting variant holder"));
+                    }
+                    if holder == 0 {
+                        let width = r.varint()?;
+                        let height = r.varint()?;
+                        let asset_id = r.string(32767)?;
+                        if let Some((idx, ser)) = target {
+                            emit_entry_header(&mut entry_w, idx, ser);
+                            entry_w.varint(0);
+                            entry_w.varint(width);
+                            entry_w.varint(height);
+                            entry_w.string(&asset_id);
+                            entry_w.bool(false); // title absent
+                            entry_w.bool(false); // author absent
+                        }
+                    } else if let (Some((idx, ser)), Some(mapped)) =
+                        (target, remap.remap_painting_variant_holder(holder))
+                    {
+                        emit_entry_header(&mut entry_w, idx, ser);
+                        entry_w.varint(mapped);
+                    }
+                }
+                _ => break,
             }
-            _ => break,
+        }
+
+        if has_meta_hooks {
+            let raw_value_767 = &val_start[..val_start.len() - r.remaining()];
+            let ctx = EntityMetadataContext {
+                entity_resource_id: entity_resource_id.as_deref(),
+                entity_id,
+                entity_type_767,
+                is_placeholder,
+                index_767,
+                serializer_id_767: ser_767,
+                serializer_name: remap.entity_data_serializer_name(ser_767),
+                raw_value_767,
+                session,
+            };
+            match registry.translate_entity_metadata(&ctx) {
+                EntityMetadataAction::Default => w.bytes(&entry_w.data),
+                EntityMetadataAction::Drop => {}
+                EntityMetadataAction::Replace(entries) => emit_custom_entries(&mut w, &entries),
+            }
+        } else {
+            w.bytes(&entry_w.data);
+        }
+
+        if stop_after {
+            break;
         }
     }
 
@@ -1723,6 +1852,8 @@ mod tests {
     #[test]
     fn villager_data_fallbacks_respect_runtime_registry_overrides() {
         let _guard = crate::vanilla_registries::RuntimeRegistriesTestGuard::new();
+        diag::reset_key("villager_data_fallback", "type:mymod:sky");
+        diag::reset_key("villager_data_fallback", "profession:mymod:alchemist");
         let json = r#"{
             "minecraft:villager_type": { "entries": { "minecraft:plains": { "protocol_id": 5 } } },
             "minecraft:villager_profession": { "entries": { "minecraft:none": { "protocol_id": 4 } } }
@@ -1751,6 +1882,127 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 5); // runtime plains
         assert_eq!(r.varint().unwrap(), 4); // runtime none
         assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
+        assert!(diag::count("villager_data_fallback", "type:mymod:sky") >= 1);
+        assert!(diag::count("villager_data_fallback", "profession:mymod:alchemist") >= 1);
+    }
+
+    #[test]
+    fn serializer_decoder_and_particle_decoder_preserve_trailing_metadata() {
+        let mut remap = RemapTable::new();
+        remap.record_entity_data_serializer(42, "mymod:vec2".into());
+        remap.record_particle(200, "mymod:spark".into());
+
+        let mut reg = BridgeRegistry::new();
+        reg.register_entity_data_serializer_decoder(
+            "mymod".into(),
+            std::sync::Arc::new(|name, rest| {
+                (name == "mymod:vec2" && rest.len() >= 2).then(|| {
+                    crate::api::DecodedEntityDataSerializer::skip(2)
+                })
+            }),
+        );
+        reg.register_particle_option_decoder(
+            "mymod".into(),
+            std::sync::Arc::new(|name, rest| {
+                (name == "mymod:spark" && rest.len() >= 3)
+                    .then(|| crate::api::DecodedParticle::skip(3))
+            }),
+        );
+
+        let mut src = Writer::new();
+        src.varint(77); // entity_id
+        // Modded serializer 42 (2-byte payload).
+        src.u8(12);
+        src.varint(42);
+        src.bytes(&[0xAA, 0xBB]);
+        // Modded particle 200 inside PARTICLE serializer (3-byte option payload).
+        src.u8(13);
+        src.varint(ser_767::PARTICLE);
+        src.varint(200);
+        src.bytes(&[0x11, 0x22, 0x33]);
+        // Trailing vanilla entries (flags + no_gravity) must survive!
+        src.u8(0);
+        src.varint(ser_767::BYTE);
+        src.i8(0x20);
+        src.u8(5);
+        src.varint(ser_767::BOOLEAN);
+        src.bool(true);
+        src.u8(END_OF_DATA);
+
+        let out = translate_set_entity_data_767_to_777(&src.data, None, &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 77);
+        // Particle fallback (poof) survived.
+        assert_eq!(r.u8().unwrap(), 13);
+        assert_eq!(r.varint().unwrap(), ser_777::PARTICLE);
+        let _poof_id = r.varint().unwrap();
+        // Trailing vanilla flags and no_gravity survived intact.
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), ser_777::BYTE);
+        assert_eq!(r.i8().unwrap(), 0x20);
+        assert_eq!(r.u8().unwrap(), 5);
+        assert_eq!(r.varint().unwrap(), ser_777::BOOLEAN);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn entity_metadata_translator_overrides_placeholder_and_drops_entry() {
+        let mut remap = RemapTable::new();
+        remap.record_entity(200, "mymod:drone".into());
+
+        let mut reg = BridgeRegistry::new();
+        reg.register_entity_metadata_translator(
+            "mymod".into(),
+            std::sync::Arc::new(|ctx| {
+                if ctx.entity_resource_id == Some("mymod:drone") && ctx.is_placeholder {
+                    match ctx.index_767 {
+                        9 => EntityMetadataAction::Replace(vec![EntityMetadataEntry777::new(
+                            3,
+                            ser_777::BOOLEAN,
+                            vec![1],
+                        )]),
+                        0 => EntityMetadataAction::Drop,
+                        _ => EntityMetadataAction::Default,
+                    }
+                } else {
+                    EntityMetadataAction::Default
+                }
+            }),
+        );
+
+        let mut src = Writer::new();
+        src.varint(88);
+        src.u8(0); // dropped by hook
+        src.varint(ser_767::BYTE);
+        src.i8(1);
+        src.u8(9); // normally stripped on placeholder, overridden by hook to index 3 bool=true
+        src.varint(ser_767::INT);
+        src.varint(123);
+        src.u8(5); // default kept
+        src.varint(ser_767::BOOLEAN);
+        src.bool(true);
+        src.u8(END_OF_DATA);
+
+        let out = translate_set_entity_data_767_to_777_with_placeholder(
+            &src.data,
+            Some(200),
+            true,
+            &remap,
+            &reg,
+        )
+        .unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 88);
+        assert_eq!(r.u8().unwrap(), 3);
+        assert_eq!(r.varint().unwrap(), ser_777::BOOLEAN);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.u8().unwrap(), 5);
+        assert_eq!(r.varint().unwrap(), ser_777::BOOLEAN);
+        assert!(r.bool().unwrap());
         assert_eq!(r.u8().unwrap(), END_OF_DATA);
         assert_eq!(r.remaining(), 0);
     }

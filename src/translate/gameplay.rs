@@ -172,10 +172,20 @@ pub fn translate_update_attributes_767_to_777(
             let op = r.varint()?;
             mods.push((id, amount, op));
         }
-        if let Some(mapped_attr) = remap.remap_attribute(attr_767) {
-            if mapped_attr >= 0 {
-                kept.push((mapped_attr, base, mods));
-            }
+        if let Some(mapped_attr) = remap.remap_attribute(attr_767).filter(|&a| a >= 0) {
+            kept.push((mapped_attr, base, mods));
+        } else {
+            let key = remap
+                .attribute_resource_name(attr_767)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("id_{attr_767}"));
+            diag::warn_once(
+                "dropped_attribute",
+                &key,
+                &format!(
+                    "dropping unmapped UPDATE_ATTRIBUTES entry '{key}' (wire id {attr_767}) on entity {entity_id}"
+                ),
+            );
         }
     }
 
@@ -302,33 +312,75 @@ pub fn translate_merchant_offers_767_to_777(
     let mut r = Reader::new(payload);
     let mut w = Writer::with_capacity(payload.len() + 16);
 
-    w.varint(r.varint()?); // container (window_id)
+    let container_id = r.varint()?;
     let offer_count = r.count(r.remaining())?;
-    w.varint(offer_count as i32);
 
-    for _ in 0..offer_count {
-        translate_item_cost_767_to_777(&mut r, &mut w, remap, registry)?;
-        if !item::translate_slot_767_to_777(&mut r, &mut w, remap, registry)? {
-            return Err(WireError::LimitExceeded("desynced merchant result slot"));
+    let mut encoded_offers: Vec<Vec<u8>> = Vec::with_capacity(offer_count.min(64));
+    let mut synced = true;
+    for offer_idx in 0..offer_count {
+        let mut ow = Writer::new();
+        if !translate_item_cost_767_to_777(&mut r, &mut ow, remap, registry)? {
+            diag::warn_once(
+                "merchant_offers_truncated",
+                &format!("container_{container_id}"),
+                &format!(
+                    "MERCHANT_OFFERS for container {container_id} truncated at offer {offer_idx}/{offer_count} cost_a due to unknown component"
+                ),
+            );
+            synced = false;
+            break;
+        }
+        if !item::translate_slot_767_to_777(&mut r, &mut ow, remap, registry)? {
+            diag::warn_once(
+                "merchant_offers_truncated",
+                &format!("container_{container_id}"),
+                &format!(
+                    "MERCHANT_OFFERS for container {container_id} truncated at offer {offer_idx}/{offer_count} result due to unknown component"
+                ),
+            );
+            synced = false;
+            break;
         }
         let has_cost_b = r.bool()?;
-        w.bool(has_cost_b);
-        if has_cost_b {
-            translate_item_cost_767_to_777(&mut r, &mut w, remap, registry)?;
+        ow.bool(has_cost_b);
+        if has_cost_b && !translate_item_cost_767_to_777(&mut r, &mut ow, remap, registry)? {
+            diag::warn_once(
+                "merchant_offers_truncated",
+                &format!("container_{container_id}"),
+                &format!(
+                    "MERCHANT_OFFERS for container {container_id} truncated at offer {offer_idx}/{offer_count} cost_b due to unknown component"
+                ),
+            );
+            synced = false;
+            break;
         }
-        w.bool(r.bool()?); // out_of_stock
-        w.i32(r.i32()?); // uses
-        w.i32(r.i32()?); // max_uses
-        w.i32(r.i32()?); // xp
-        w.i32(r.i32()?); // special_price_diff
-        w.f32(r.f32()?); // price_multiplier
-        w.i32(r.i32()?); // demand
+        ow.bool(r.bool()?); // out_of_stock
+        ow.i32(r.i32()?); // uses
+        ow.i32(r.i32()?); // max_uses
+        ow.i32(r.i32()?); // xp
+        ow.i32(r.i32()?); // special_price_diff
+        ow.f32(r.f32()?); // price_multiplier
+        ow.i32(r.i32()?); // demand
+        encoded_offers.push(ow.data);
     }
 
-    w.varint(r.varint()?); // villager level
-    w.varint(r.varint()?); // villager xp
-    w.bool(r.bool()?); // show_progress
-    w.bool(r.bool()?); // can_restock
+    w.varint(container_id);
+    w.varint(encoded_offers.len() as i32);
+    for offer in encoded_offers {
+        w.bytes(&offer);
+    }
+
+    if synced {
+        w.varint(r.varint()?); // villager level
+        w.varint(r.varint()?); // villager xp
+        w.bool(r.bool()?); // show_progress
+        w.bool(r.bool()?); // can_restock
+    } else {
+        w.varint(0); // villager level
+        w.varint(0); // villager xp
+        w.bool(false); // show_progress
+        w.bool(false); // can_restock
+    }
     Ok(w.data)
 }
 
@@ -1056,7 +1108,7 @@ fn translate_item_cost_767_to_777(
     w: &mut Writer,
     remap: &RemapTable,
     registry: &BridgeRegistry,
-) -> WireResult<()> {
+) -> WireResult<bool> {
     let item_id = r.varint()?;
     let count = r.varint()?;
     let comp_count = r.count(256)?;
@@ -1065,9 +1117,9 @@ fn translate_item_cost_767_to_777(
         w.varint(mapped_item);
         w.varint(count);
         w.varint(0);
-        return Ok(());
+        return Ok(true);
     }
-    let added = item::translate_exact_components_767_to_777(r, comp_count, remap, registry)?;
+    let (added, synced) = item::translate_exact_components_767_to_777(r, comp_count, remap, registry)?;
     w.varint(mapped_item);
     w.varint(count);
     w.varint(added.len() as i32);
@@ -1075,7 +1127,7 @@ fn translate_item_cost_767_to_777(
         w.varint(id);
         w.bytes(&data);
     }
-    Ok(())
+    Ok(synced)
 }
 
 #[cfg(test)]
@@ -1746,5 +1798,131 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn merchant_offers_preserves_complete_offers_on_component_desync() {
+        let mut remap = RemapTable::new();
+        remap.record_item(805, "minecraft:diamond".into());
+        let registry = BridgeRegistry::new();
+
+        let write_offer_0 = |w: &mut Writer| {
+            w.varint(805);
+            w.varint(1);
+            w.varint(0);
+            w.varint(1);
+            w.varint(805);
+            w.varint(0);
+            w.varint(0);
+            w.bool(false); // no cost_b
+            w.bool(false); // out_of_stock
+            w.i32(0);
+            w.i32(8);
+            w.i32(3);
+            w.i32(0);
+            w.f32(0.05);
+            w.i32(0);
+        };
+        let assert_only_offer_0 = |out: &[u8], expected_container: i32| {
+            let mut r = Reader::new(out);
+            assert_eq!(r.varint().unwrap(), expected_container);
+            assert_eq!(r.varint().unwrap(), 1); // offer 0 kept, offer 1 dropped
+            assert_eq!(r.varint().unwrap(), 1012); // cost_a diamond
+            assert_eq!(r.varint().unwrap(), 1);
+            assert_eq!(r.varint().unwrap(), 0);
+            assert_eq!(r.varint().unwrap(), 1); // result diamond
+            assert_eq!(r.varint().unwrap(), 1012);
+            assert_eq!(r.varint().unwrap(), 0);
+            assert_eq!(r.varint().unwrap(), 0);
+            assert!(!r.bool().unwrap()); // no cost_b
+            assert!(!r.bool().unwrap()); // out_of_stock
+            assert_eq!(r.i32().unwrap(), 0);
+            assert_eq!(r.i32().unwrap(), 8);
+            assert_eq!(r.i32().unwrap(), 3);
+            assert_eq!(r.i32().unwrap(), 0);
+            assert_eq!(r.f32().unwrap(), 0.05);
+            assert_eq!(r.i32().unwrap(), 0);
+            // Safe trailing defaults.
+            assert_eq!(r.varint().unwrap(), 0);
+            assert_eq!(r.varint().unwrap(), 0);
+            assert!(!r.bool().unwrap());
+            assert!(!r.bool().unwrap());
+            assert_eq!(r.remaining(), 0);
+        };
+
+        // Case (a): unknown component >= 57 on cost_a.
+        let mut a = Writer::new();
+        a.varint(11);
+        a.varint(2);
+        write_offer_0(&mut a);
+        a.varint(805);
+        a.varint(1);
+        a.varint(1); // 1 exact component
+        a.varint(77); // unknown modded component
+        a.bytes(&[0xAA, 0xBB]);
+        diag::reset_key("merchant_offers_truncated", "container_11");
+        let out_a = translate_merchant_offers_767_to_777(&a.data, &remap, &registry).unwrap();
+        assert_only_offer_0(&out_a, 11);
+        assert!(diag::count("merchant_offers_truncated", "container_11") >= 1);
+
+        // Case (b): unknown component >= 57 on result slot.
+        let mut b = Writer::new();
+        b.varint(12);
+        b.varint(2);
+        write_offer_0(&mut b);
+        b.varint(805);
+        b.varint(1);
+        b.varint(0);
+        b.varint(1); // result count
+        b.varint(805);
+        b.varint(1); // added
+        b.varint(0); // removed
+        b.varint(78); // unknown modded component
+        b.bytes(&[0xCC, 0xDD]);
+        diag::reset_key("merchant_offers_truncated", "container_12");
+        let out_b = translate_merchant_offers_767_to_777(&b.data, &remap, &registry).unwrap();
+        assert_only_offer_0(&out_b, 12);
+        assert!(diag::count("merchant_offers_truncated", "container_12") >= 1);
+
+        // Case (c): unknown component >= 57 on cost_b.
+        let mut c = Writer::new();
+        c.varint(13);
+        c.varint(2);
+        write_offer_0(&mut c);
+        c.varint(805);
+        c.varint(1);
+        c.varint(0);
+        c.varint(1); // valid result
+        c.varint(805);
+        c.varint(0);
+        c.varint(0);
+        c.bool(true); // has cost_b
+        c.varint(805);
+        c.varint(1);
+        c.varint(1);
+        c.varint(79); // unknown modded component
+        c.bytes(&[0xEE]);
+        diag::reset_key("merchant_offers_truncated", "container_13");
+        let out_c = translate_merchant_offers_767_to_777(&c.data, &remap, &registry).unwrap();
+        assert_only_offer_0(&out_c, 13);
+        assert!(diag::count("merchant_offers_truncated", "container_13") >= 1);
+    }
+
+    #[test]
+    fn update_attributes_logs_dropped_unmapped_attribute() {
+        diag::reset_key("dropped_attribute", "mymod:mana");
+        let mut remap = RemapTable::new();
+        remap.record_attribute(99, "mymod:mana".into());
+        let mut w = Writer::new();
+        w.varint(7); // entity_id
+        w.varint(1); // 1 attribute
+        w.varint(99);
+        w.f64(10.0);
+        w.varint(0);
+        let out = translate_update_attributes_767_to_777(&w.data, &remap).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 7);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert!(diag::count("dropped_attribute", "mymod:mana") >= 1);
     }
 }

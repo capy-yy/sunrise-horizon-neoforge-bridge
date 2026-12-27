@@ -146,8 +146,13 @@ Every public signature uses only `std` types and `#[non_exhaustive]` bridge stru
 ### Content Mappers & Codec Hooks
 - `register_block_mapper(namespace, mapper)` (`Fn(&str) -> Option<u32>`) / `register_contextual_block_mapper(namespace, mapper)`
 - `register_block_state_counter(namespace, counter)` (`Fn(&str) -> Option<u32>`): how many block states a block has on the server. NeoForge does not send this. Block-state reconstruction stops at the first uncounted modded block so later blocks do not receive reconstructed state ranges until its counter is supplied (retaining one initial state only for an uncounted trailing modded block when no vanilla block follows).
+- `register_block_state_schema(namespace, provider)` / `register_block_state_property_resolver(namespace, resolver)` (and `register_fallback_*` variants): supply ordered `BlockStatePropertyDef` schemas or offset resolvers so `BlockMapContext.properties` is populated and state counts can be derived automatically.
+- `register_block_entity_translator(namespace, translator)` / `register_fallback_block_entity_translator(translator)`: translate modded or custom block entities in both `BLOCK_ENTITY_DATA` and `LEVEL_CHUNK_WITH_LIGHT` with world position and raw `767` NBT.
+- `register_menu_mapper(namespace, mapper)` / `register_fallback_menu_mapper(mapper)`: map custom `OPEN_SCREEN` and `neoforge:advanced_open_screen` menus (with optional `extra_data` and `title_override`).
 - `register_item_mapper(namespace, mapper)` (`Fn(&str) -> Option<i32>`) / `register_extended_item_mapper(namespace, mapper)` returning `MappedItem` (with optional synthesized `ITEM_NAME`, appended `LORE`, and `EquippableSlot`)
 - `register_entity_mapper(namespace, mapper)` (`Fn(&str) -> Option<i32>`) / `register_contextual_entity_mapper(namespace, mapper)`
+- `register_entity_data_serializer_decoder(namespace, decoder)` / `register_fallback_entity_data_serializer_decoder(decoder)`: skip or decode modded `EntityDataSerializers` without truncating trailing vanilla metadata entries.
+- `register_entity_metadata_translator(namespace, translator)` / `register_fallback_entity_metadata_translator(translator)`: typed per-entry `SET_ENTITY_DATA` translator/override hook.
 - `register_data_component_decoder`, `register_particle_option_decoder`, `register_command_argument_skipper`, `register_entity_interact_mode`
 
 ### Fallback Provider Hooks (for `sunrise-force-join-neoforge`)

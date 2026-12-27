@@ -16,14 +16,17 @@
 
 use std::collections::BTreeMap;
 
+use crate::api::{BlockEntityContext, BridgeRegistry, SessionInfo};
 use crate::diag;
 use crate::remap::RemapTable;
 use crate::translate::text;
+#[cfg(test)]
 use crate::vanilla_registries::map_vanilla_block_entity_type_767_to_777;
 use crate::wire::{read_nbt_value, write_nbt_value, NbtValue, Reader, WireResult, Writer};
 
 /// Highest vanilla `minecraft:block_entity_type` protocol ID in MC `1.21.1` (`767`):
 /// `minecraft:vault` (`43`).
+#[cfg(test)]
 pub const VANILLA_1_21_1_MAX_BLOCK_ENTITY_TYPE_ID: i32 = 43;
 
 /// `1.21.1` (`767`) `minecraft:block_entity_type` protocol IDs referenced by NBT translation.
@@ -62,6 +65,34 @@ mod be_767 {
 const MAX_JSON_DEPTH: usize = 128;
 const MAX_ITEM_DEPTH: usize = 64;
 
+/// Unpack a Minecraft packed `BlockPos` (`26-bit x | 26-bit z | 12-bit y`, signed).
+pub(crate) fn unpack_block_pos(packed: i64) -> (i32, i32, i32) {
+    let x = (packed >> 38) as i32;
+    let y = ((packed << 52) >> 52) as i32;
+    let z = ((packed << 26) >> 38) as i32;
+    (x, y, z)
+}
+
+fn validate_hook_nbt(nbt_bytes: Vec<u8>, name: &str) -> Option<Vec<u8>> {
+    if nbt_bytes.is_empty() {
+        return Some(vec![0x0A, 0x00]);
+    }
+    let mut nr = Reader::new(&nbt_bytes);
+    match read_nbt_value(&mut nr) {
+        Ok(NbtValue::Compound(_)) if nr.remaining() == 0 => Some(nbt_bytes),
+        _ => {
+            diag::warn_once(
+                "invalid_block_entity_hook_nbt",
+                name,
+                &format!(
+                    "dropping block entity '{name}' because BlockEntityTranslator returned non-compound or malformed NBT"
+                ),
+            );
+            None
+        }
+    }
+}
+
 /// Map a `767` `minecraft:block_entity_type` protocol ID to `777`.
 ///
 /// Verified vanilla `767 -> 777` shifts (matching `BLOCK_ENTITY_TYPE_RUNS_767_TO_777`):
@@ -73,7 +104,7 @@ const MAX_ITEM_DEPTH: usize = 64;
 /// - `>= 44` (unmapped modded types) -> `None` (dropped to avoid colliding with `777` vanilla IDs
 ///   `44..=48` or referencing unregistered entries)
 /// - `< 0` -> `None`
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn translate_block_entity_type_767_to_777(be_type_767: i32) -> Option<i32> {
     if !(0..=VANILLA_1_21_1_MAX_BLOCK_ENTITY_TYPE_ID).contains(&be_type_767) {
         return None;
@@ -81,42 +112,107 @@ pub fn translate_block_entity_type_767_to_777(be_type_767: i32) -> Option<i32> {
     map_vanilla_block_entity_type_767_to_777(be_type_767)
 }
 
-/// Translate `BLOCK_ENTITY_DATA` (`0x07` in `767` -> `6` in `777`).
+/// Translate one block entity entry shared by `BLOCK_ENTITY_DATA` and `LEVEL_CHUNK_WITH_LIGHT`.
 ///
-/// Reads `(pos: i64, be_type: VarInt, nbt)`. Returns `Ok(None)` when the block entity type was
-/// removed in `777` (currently `minecraft:bed`, ID `24`) or is an unmapped modded type (`>= 44`),
-/// logging a deduplicated warning. Empty (`NbtValue::End`) or non-compound roots are upgraded to
-/// an empty `NbtValue::Compound` because `777` uses `TrustedCompound`.
+/// Precedence: namespace [`crate::api::BlockEntityTranslator`] -> [`RemapTable`] vanilla
+/// mapping -> fallback [`crate::api::BlockEntityTranslator`] -> drop with `diag::warn_once`.
+pub(crate) fn translate_block_entity_entry_767_to_777(
+    be_type_767: i32,
+    nbt: NbtValue,
+    raw_nbt: &[u8],
+    position: (i32, i32, i32),
+    session: Option<&SessionInfo>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> Option<(i32, Vec<u8>)> {
+    let name = remap
+        .block_entity_type_name(be_type_767)
+        .unwrap_or_else(|| format!("unknown:block_entity_{be_type_767}"));
+    let ctx = BlockEntityContext {
+        resource_id: &name,
+        wire_type_id: be_type_767,
+        position,
+        raw_nbt,
+        session,
+    };
+    if let Some(translated) = registry.translate_block_entity_namespace(&ctx) {
+        if translated.type_id_777 >= 0 {
+            if let Some(validated) = validate_hook_nbt(translated.nbt_777, &name) {
+                return Some((translated.type_id_777, validated));
+            }
+        }
+    }
+    if let Some(be_type_777) = remap.remap_block_entity_type(be_type_767) {
+        let canonical_767 = remap
+            .canonical_vanilla_block_entity_767(be_type_767)
+            .unwrap_or(be_type_767);
+        let translated_nbt = translate_block_entity_nbt(canonical_767, nbt);
+        let mut nw = Writer::with_capacity(raw_nbt.len() + 16);
+        write_nbt_value(&mut nw, &translated_nbt);
+        return Some((be_type_777, nw.data));
+    }
+    if let Some(translated) = registry.translate_block_entity_fallback(&ctx) {
+        if translated.type_id_777 >= 0 {
+            if let Some(validated) = validate_hook_nbt(translated.nbt_777, &name) {
+                return Some((translated.type_id_777, validated));
+            }
+        }
+    }
+    diag::warn_once(
+        "dropped_block_entity",
+        &name,
+        &format!("dropping unmapped/removed block entity '{name}' (wire id {be_type_767})"),
+    );
+    None
+}
+
+/// Translate `BLOCK_ENTITY_DATA` (`0x07` in `767` -> `6` in `777`) with session context and
+/// [`crate::api::BlockEntityTranslator`] hooks.
+pub fn translate_block_entity_data_767_to_777_with_context(
+    payload: &[u8],
+    session: Option<&SessionInfo>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Option<Vec<u8>>> {
+    let mut r = Reader::new(payload);
+    let pos_packed = r.i64()?;
+    let be_type_767 = r.varint()?;
+    let nbt_start = r.rest();
+    let nbt = read_nbt_value(&mut r)?;
+    let raw_nbt = &nbt_start[..nbt_start.len() - r.remaining()];
+    let position = unpack_block_pos(pos_packed);
+
+    let Some((be_type_777, nbt_bytes)) = translate_block_entity_entry_767_to_777(
+        be_type_767,
+        nbt,
+        raw_nbt,
+        position,
+        session,
+        remap,
+        registry,
+    ) else {
+        return Ok(None);
+    };
+
+    let mut w = Writer::with_capacity(nbt_bytes.len() + 16);
+    w.i64(pos_packed);
+    w.varint(be_type_777);
+    w.bytes(&nbt_bytes);
+    Ok(Some(w.data))
+}
+
+/// Translate `BLOCK_ENTITY_DATA` (`0x07` in `767` -> `6` in `777`).
+#[cfg(test)]
 pub fn translate_block_entity_data_767_to_777(
     payload: &[u8],
     remap: &RemapTable,
 ) -> WireResult<Option<Vec<u8>>> {
-    let mut r = Reader::new(payload);
-    let pos = r.i64()?;
-    let be_type_767 = r.varint()?;
-    let nbt = read_nbt_value(&mut r)?;
-
-    let Some(be_type_777) = remap.remap_block_entity_type(be_type_767) else {
-        let name = remap
-            .block_entity_type_name(be_type_767)
-            .unwrap_or_else(|| format!("unknown:block_entity_{be_type_767}"));
-        diag::warn_once(
-            "dropped_block_entity",
-            &name,
-            &format!("dropping BLOCK_ENTITY_DATA for unmapped/removed block entity '{name}' (wire id {be_type_767})"),
-        );
-        return Ok(None);
-    };
-
-    let canonical_767 = remap
-        .canonical_vanilla_block_entity_767(be_type_767)
-        .unwrap_or(be_type_767);
-    let translated_nbt = translate_block_entity_nbt(canonical_767, nbt);
-    let mut w = Writer::with_capacity(payload.len() + 16);
-    w.i64(pos);
-    w.varint(be_type_777);
-    write_nbt_value(&mut w, &translated_nbt);
-    Ok(Some(w.data))
+    translate_block_entity_data_767_to_777_with_context(
+        payload,
+        None,
+        remap,
+        &BridgeRegistry::new(),
+    )
 }
 
 /// Translate a `767` block entity NBT payload into `777`-compatible NBT.
@@ -1376,5 +1472,37 @@ mod tests {
             crate::diag::count("dropped_block_entity", "unknown:block_entity_999"),
             1
         );
+    }
+
+    #[test]
+    fn block_entity_translator_hook_handles_modded_block_entity() {
+        let mut remap = RemapTable::new();
+        remap.record_block_entity_type(55, "create:basin".into());
+        let mut reg = BridgeRegistry::new();
+        reg.register_block_entity_translator(
+            "create".into(),
+            std::sync::Arc::new(|ctx| {
+                if ctx.resource_id == "create:basin" && ctx.wire_type_id == 55 {
+                    let mut nw = Writer::new();
+                    write_nbt_value(&mut nw, &compound([("CustomName", s("Basin"))]));
+                    Some(crate::api::TranslatedBlockEntity::new(1, nw.data))
+                } else {
+                    None
+                }
+            }),
+        );
+        let pos: i64 = (10i64 << 38) | (20i64 << 12) | 64i64;
+        let raw = build_be_packet(pos, 55, &compound([("fluid", s("water"))]));
+        let out = translate_block_entity_data_767_to_777_with_context(&raw, None, &remap, &reg)
+            .unwrap()
+            .expect("hook should translate modded block entity");
+        let mut r = Reader::new(&out);
+        assert_eq!(r.i64().unwrap(), pos);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(
+            read_nbt_value(&mut r).unwrap(),
+            compound([("CustomName", s("Basin"))])
+        );
+        assert_eq!(r.remaining(), 0);
     }
 }
