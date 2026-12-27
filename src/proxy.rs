@@ -1,7 +1,7 @@
 //! In-process `127.0.0.1:<port>` TCP translating proxy bridging Sunrise 26.3 (`777`)
 //! clients to NeoForge 1.21.1 (`21.1.248`, protocol `767`) servers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -9,13 +9,82 @@ use std::thread;
 use std::time::Duration;
 
 use crate::api::{global_registry, ChannelFlow, ChannelSpec, SessionInfo};
+use crate::diag;
 use crate::translate::{ConnectionTranslator, ProtocolState, UpstreamTarget};
 use crate::wire::{decode_raw_frame, read_raw_frame, write_frame, write_nbt_text, Writer};
 
 const NF_SCHEME_PREFIX: &str = "nf://";
+const MAX_PROBED_SERVERS: usize = 64;
+const MAX_PROBED_CHANNELS_PER_SERVER: usize = 256;
+
+#[derive(Default)]
+struct ProbedChannelStore {
+    entries: HashMap<String, Vec<ChannelSpec>>,
+    lru: VecDeque<String>,
+}
+
+impl ProbedChannelStore {
+    fn touch(&mut self, server_addr: &str) {
+        if let Some(pos) = self.lru.iter().position(|k| k == server_addr) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(server_addr.to_owned());
+    }
+
+    fn get(&mut self, server_addr: &str) -> Vec<ChannelSpec> {
+        let Some(channels) = self.entries.get(server_addr).cloned() else {
+            return Vec::new();
+        };
+        self.touch(server_addr);
+        channels
+    }
+
+    fn record(
+        &mut self,
+        server_addr: &str,
+        probed: &[ChannelSpec],
+        max_servers: usize,
+        max_channels_per_server: usize,
+    ) -> (usize, usize, usize, usize) {
+        if max_servers == 0 || max_channels_per_server == 0 {
+            return (0, 0, 0, 0);
+        }
+        if !self.entries.contains_key(server_addr) {
+            while self.entries.len() >= max_servers {
+                if let Some(oldest) = self.lru.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.entries.insert(server_addr.to_owned(), Vec::new());
+        }
+        self.touch(server_addr);
+        let entry = self.entries.entry(server_addr.to_owned()).or_default();
+        let capped = merge_probed_channels_bounded(entry, probed, max_channels_per_server);
+        if capped {
+            diag::warn_once(
+                "probed_channels_cap",
+                server_addr,
+                &format!(
+                    "probed channel cache for '{server_addr}' reached cap ({max_channels_per_server}); ignoring additional new channels"
+                ),
+            );
+        }
+        let (mut sb, mut cb, mut bi) = (0usize, 0usize, 0usize);
+        for ch in entry.iter() {
+            match ch.flow {
+                ChannelFlow::Serverbound => sb += 1,
+                ChannelFlow::Clientbound => cb += 1,
+                _ => bi += 1,
+            }
+        }
+        (entry.len(), sb, cb, bi)
+    }
+}
 
 static PROXY_CACHE: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
-static PROBED_CHANNELS: OnceLock<Mutex<HashMap<String, Vec<ChannelSpec>>>> = OnceLock::new();
+static PROBED_CHANNELS: OnceLock<Mutex<ProbedChannelStore>> = OnceLock::new();
 
 fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -63,18 +132,31 @@ fn proxy_cache() -> &'static Mutex<HashMap<String, &'static str>> {
     PROXY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn probed_channels_store() -> &'static Mutex<HashMap<String, Vec<ChannelSpec>>> {
-    PROBED_CHANNELS.get_or_init(|| Mutex::new(HashMap::new()))
+fn probed_channels_store() -> &'static Mutex<ProbedChannelStore> {
+    PROBED_CHANNELS.get_or_init(|| Mutex::new(ProbedChannelStore::default()))
 }
 
-fn merge_probed_channels(entry: &mut Vec<ChannelSpec>, probed: &[ChannelSpec]) {
+fn merge_probed_channels_bounded(
+    entry: &mut Vec<ChannelSpec>,
+    probed: &[ChannelSpec],
+    max_channels: usize,
+) -> bool {
+    let mut dropped = false;
     for ch in probed {
         if let Some(existing) = entry.iter_mut().find(|existing| existing.id == ch.id) {
             *existing = ch.clone();
-        } else {
+        } else if entry.len() < max_channels {
             entry.push(ch.clone());
+        } else {
+            dropped = true;
         }
     }
+    dropped
+}
+
+#[cfg(test)]
+fn merge_probed_channels(entry: &mut Vec<ChannelSpec>, probed: &[ChannelSpec]) {
+    let _ = merge_probed_channels_bounded(entry, probed, MAX_PROBED_CHANNELS_PER_SERVER);
 }
 
 /// Resolve whether `address` should be intercepted by the NeoForge bridge.
@@ -176,10 +258,7 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
     let server_stream = TcpStream::connect(&server_addr)?;
     let _ = server_stream.set_nodelay(true);
 
-    let extra_channels = lock_or_recover(probed_channels_store())
-        .get(&server_addr)
-        .cloned()
-        .unwrap_or_default();
+    let extra_channels = lock_or_recover(probed_channels_store()).get(&server_addr);
 
     let translator = Arc::new(Mutex::new(ConnectionTranslator::with_extra_channels(
         upstream,
@@ -399,24 +478,14 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
         };
 
         if !actions.probed_channels.is_empty() {
-            let mut store = lock_or_recover(probed_channels_store());
-            let entry = store.entry(server_addr.clone()).or_default();
-            merge_probed_channels(entry, &actions.probed_channels);
-            let (mut sb, mut cb, mut bi) = (0usize, 0usize, 0usize);
-            for ch in entry.iter() {
-                match ch.flow {
-                    ChannelFlow::Serverbound => sb += 1,
-                    ChannelFlow::Clientbound => cb += 1,
-                    _ => bi += 1,
-                }
-            }
+            let (total, sb, cb, bi) = lock_or_recover(probed_channels_store()).record(
+                &server_addr,
+                &actions.probed_channels,
+                MAX_PROBED_SERVERS,
+                MAX_PROBED_CHANNELS_PER_SERVER,
+            );
             eprintln!(
-                "[nf-bridge] cached {} probed channel(s) for {} (serverbound={}, clientbound={}, bidirectional={})",
-                entry.len(),
-                server_addr,
-                sb,
-                cb,
-                bi
+                "[nf-bridge] cached {total} probed channel(s) for {server_addr} (serverbound={sb}, clientbound={cb}, bidirectional={bi})"
             );
         }
 
@@ -757,6 +826,34 @@ mod tests {
         assert_eq!(cache[0].flow, ChannelFlow::Serverbound);
         assert_eq!(cache[1].id, "sable:stop_tracking_sub_level");
         assert_eq!(cache[1].flow, ChannelFlow::Clientbound);
+    }
+
+    #[test]
+    fn probed_channel_store_bounds_servers_and_channels_per_server() {
+        diag::reset_key("probed_channels_cap", "srv-a:25565");
+        let mut store = ProbedChannelStore::default();
+        let mk = |id: &str, ver: &str| ChannelSpec::new(id, ver, ChannelFlow::Bidirectional, true);
+
+        // Per-server cap allows updates to existing IDs while rejecting excess new IDs.
+        let (total, _, _, bi) = store.record(
+            "srv-a:25565",
+            &[mk("mod:a", "1"), mk("mod:b", "1"), mk("mod:c", "1")],
+            2,
+            2,
+        );
+        assert_eq!((total, bi), (2, 2));
+        assert!(diag::count("probed_channels_cap", "srv-a:25565") >= 1);
+        let (total_u, _, _, _) = store.record("srv-a:25565", &[mk("mod:a", "2")], 2, 2);
+        assert_eq!(total_u, 2);
+        assert_eq!(store.get("srv-a:25565")[0].version, "2");
+
+        // Touching srv-a keeps it alive while srv-b is evicted when srv-c arrives.
+        let _ = store.record("srv-b:25565", &[mk("mod:x", "1")], 2, 2);
+        assert_eq!(store.get("srv-a:25565").len(), 2);
+        let _ = store.record("srv-c:25565", &[mk("mod:y", "1")], 2, 2);
+        assert!(store.get("srv-b:25565").is_empty());
+        assert_eq!(store.get("srv-a:25565").len(), 2);
+        assert_eq!(store.get("srv-c:25565").len(), 1);
     }
 
     #[test]

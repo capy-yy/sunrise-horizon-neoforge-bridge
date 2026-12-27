@@ -298,6 +298,13 @@ fn translate_slot_to_template_inner(
     depth: usize,
 ) -> WireResult<bool> {
     if depth >= MAX_SLOT_DEPTH {
+        diag::warn_once(
+            "slot_depth_exceeded",
+            "item_stack_template",
+            &format!(
+                "nested ItemStackTemplate depth reached MAX_SLOT_DEPTH ({MAX_SLOT_DEPTH}); truncating item patch"
+            ),
+        );
         let _ = r.take_rest();
         return Ok(false);
     }
@@ -642,15 +649,19 @@ fn apply_mapped_item_metadata(outcome: &ItemRemapOutcome, added: &mut Vec<(i32, 
 
 /// Translate `count` exact `767` data components (e.g. merchant `ItemCost` predicates) using
 /// canonical ID mapping and registered [`crate::api::DataComponentDecoder`] hooks.
+///
+/// Returns `(translated_components, synced)` where `synced == false` indicates an unknown or
+/// undecodable component drained the remaining reader (already logged via `diag::warn_once`).
 pub fn translate_exact_components_767_to_777(
     r: &mut Reader<'_>,
     count: usize,
     remap: &RemapTable,
     registry: &BridgeRegistry,
-) -> WireResult<Vec<(i32, Vec<u8>)>> {
+) -> WireResult<(Vec<(i32, Vec<u8>)>, bool)> {
     let mut added_out: Vec<(i32, Vec<u8>)> = Vec::with_capacity(count.min(32));
     let mut hide_tooltip = false;
     let mut hidden_components: Vec<i32> = Vec::new();
+    let mut synced = true;
     for _ in 0..count {
         let wire_comp_id = r.varint()?;
         if !translate_added_component_767_to_777(
@@ -663,13 +674,12 @@ pub fn translate_exact_components_767_to_777(
             &mut hide_tooltip,
             &mut hidden_components,
         )? {
-            return Err(WireError::LimitExceeded(
-                "unknown 767 item cost component",
-            ));
+            synced = false;
+            break;
         }
     }
     finalize_tooltip_display(&mut added_out, hide_tooltip, &hidden_components);
-    Ok(added_out)
+    Ok((added_out, synced))
 }
 
 fn finalize_tooltip_display(
@@ -869,6 +879,18 @@ fn translate_added_component_767_to_777(
                 let slot = r.varint()?;
                 if let Some(attr_777) = remap.remap_attribute(attr_767) {
                     kept.push((attr_777, id, amount, op, slot));
+                } else {
+                    let key = remap
+                        .attribute_resource_name(attr_767)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("id_{attr_767}"));
+                    diag::warn_once(
+                        "dropped_item_attribute",
+                        &key,
+                        &format!(
+                            "dropping unmapped ATTRIBUTE_MODIFIERS entry '{key}' (wire id {attr_767})"
+                        ),
+                    );
                 }
             }
             let show = r.bool()?;
@@ -1060,7 +1082,24 @@ fn translate_added_component_767_to_777(
         31 => {
             let has_potion = r.bool()?;
             let mapped_potion = if has_potion {
-                remap.remap_potion(r.varint()?)
+                let potion_767 = r.varint()?;
+                match remap.remap_potion(potion_767) {
+                    Some(p) => Some(p),
+                    None => {
+                        let key = remap
+                            .potion_resource_name(potion_767)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("id_{potion_767}"));
+                        diag::warn_once(
+                            "dropped_potion",
+                            &key,
+                            &format!(
+                                "dropping unmapped POTION_CONTENTS potion '{key}' (wire id {potion_767})"
+                            ),
+                        );
+                        None
+                    }
+                }
             } else {
                 None
             };
@@ -1098,6 +1137,18 @@ fn translate_added_component_767_to_777(
                 let duration = r.varint()?;
                 if let Some(eff_777) = remap.remap_mob_effect(eff_767) {
                     kept.push((eff_777, duration));
+                } else {
+                    let key = remap
+                        .mob_effect_resource_name(eff_767)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("id_{eff_767}"));
+                    diag::warn_once(
+                        "dropped_stew_effect",
+                        &key,
+                        &format!(
+                            "dropping unmapped SUSPICIOUS_STEW_EFFECTS entry '{key}' (wire id {eff_767})"
+                        ),
+                    );
                 }
             }
             let mut w = Writer::new();
@@ -1341,6 +1392,13 @@ fn translate_added_component_767_to_777(
                     continue;
                 }
                 if depth + 1 >= MAX_SLOT_DEPTH {
+                    diag::warn_once(
+                        "slot_depth_exceeded",
+                        "container_component",
+                        &format!(
+                            "nested CONTAINER component depth reached MAX_SLOT_DEPTH ({MAX_SLOT_DEPTH}); truncating item patch"
+                        ),
+                    );
                     let _ = r.take_rest();
                     ok = false;
                     break;
@@ -1518,6 +1576,15 @@ fn read_mob_effect_767(
     let mut details = Writer::new();
     read_effect_details(r, &mut details, depth)?;
     let Some(effect_777) = remap.remap_mob_effect(effect_767) else {
+        let key = remap
+            .mob_effect_resource_name(effect_767)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("id_{effect_767}"));
+        diag::warn_once(
+            "dropped_mob_effect",
+            &key,
+            &format!("dropping unmapped mob effect '{key}' (wire id {effect_767})"),
+        );
         return Ok(None);
     };
     let mut w = Writer::with_capacity(details.data.len() + 5);
@@ -1645,6 +1712,13 @@ fn translate_typed_entity_data_767_to_777(
         None => default_type_id,
     };
     let Some(type_id) = type_id else {
+        let kind = if is_entity { "entity" } else { "block_entity" };
+        let id_label = explicit_id.as_deref().unwrap_or("missing_id");
+        diag::warn_once(
+            "dropped_typed_entity_data",
+            &format!("{kind}:{id_label}"),
+            &format!("dropping typed {kind} NBT data for unmapped id '{id_label}'"),
+        );
         return Ok(None);
     };
     let mut w = Writer::new();
@@ -2408,7 +2482,9 @@ mod tests {
         cost.varint(95);
         cost.bytes(&[0x33, 0x44]);
         let mut cr = Reader::new(&cost.data);
-        let exact = translate_exact_components_767_to_777(&mut cr, 2, &remap, &reg).unwrap();
+        let (exact, synced) =
+            translate_exact_components_767_to_777(&mut cr, 2, &remap, &reg).unwrap();
+        assert!(synced);
         assert_eq!(cr.remaining(), 0);
         assert_eq!(exact.len(), 2);
         assert_eq!(exact[0], (id_777::DAMAGE, vec![7]));
@@ -2688,5 +2764,128 @@ mod tests {
             NbtValue::String("Horn".to_owned())
         );
         assert_eq!(or.remaining(), 0);
+    }
+
+    #[test]
+    fn logs_slot_depth_exceeded_warnings_for_bundle_and_container() {
+        let remap = RemapTable::new();
+        let reg = BridgeRegistry::new();
+
+        // Build deeply nested bundle_contents (comp 30) exceeding MAX_SLOT_DEPTH (32).
+        diag::reset_key("slot_depth_exceeded", "item_stack_template");
+        let mut inner = Writer::new();
+        inner.varint(1); // count
+        inner.varint(1); // stone
+        inner.varint(0);
+        inner.varint(0);
+        for _ in 0..=MAX_SLOT_DEPTH {
+            let mut outer = Writer::new();
+            outer.varint(1); // count
+            outer.varint(1); // item
+            outer.varint(1); // added: bundle_contents
+            outer.varint(0); // removed
+            outer.varint(30); // BUNDLE_CONTENTS
+            outer.varint(1); // 1 nested ItemStackTemplate
+            outer.bytes(&inner.data);
+            inner = outer;
+        }
+        let mut br = Reader::new(&inner.data);
+        let mut bw = Writer::new();
+        assert!(!translate_slot_767_to_777(&mut br, &mut bw, &remap, &reg).unwrap());
+        assert!(diag::count("slot_depth_exceeded", "item_stack_template") >= 1);
+
+        // Build deeply nested container (comp 52) exceeding MAX_SLOT_DEPTH (32).
+        diag::reset_key("slot_depth_exceeded", "container_component");
+        let mut cinner = Writer::new();
+        cinner.varint(1);
+        cinner.varint(1);
+        cinner.varint(0);
+        cinner.varint(0);
+        for _ in 0..=MAX_SLOT_DEPTH {
+            let mut outer = Writer::new();
+            outer.varint(1);
+            outer.varint(1);
+            outer.varint(1);
+            outer.varint(0);
+            outer.varint(52); // CONTAINER
+            outer.varint(1); // 1 slot
+            outer.bytes(&cinner.data);
+            cinner = outer;
+        }
+        let mut cr = Reader::new(&cinner.data);
+        let mut cw = Writer::new();
+        assert!(!translate_slot_767_to_777(&mut cr, &mut cw, &remap, &reg).unwrap());
+        assert!(diag::count("slot_depth_exceeded", "container_component") >= 1);
+    }
+
+    #[test]
+    fn logs_warn_once_on_dropped_item_attributes_potions_effects_and_typed_entity_data() {
+        diag::reset_key("dropped_item_attribute", "mymod:mana");
+        diag::reset_key("dropped_potion", "mymod:elixir");
+        diag::reset_key("dropped_stew_effect", "mymod:glow");
+        diag::reset_key("dropped_mob_effect", "mymod:chill");
+        diag::reset_key("dropped_typed_entity_data", "entity:mymod:firefly");
+
+        let mut remap = RemapTable::new();
+        remap.record_attribute(90, "mymod:mana".into());
+        remap.record_potion(91, "mymod:elixir".into());
+        remap.record_mob_effect(92, "mymod:glow".into());
+        remap.record_mob_effect(93, "mymod:chill".into());
+        let reg = BridgeRegistry::new();
+
+        // 1. ATTRIBUTE_MODIFIERS (12)
+        let mut attr = Writer::new();
+        attr.varint(1); // 1 modifier
+        attr.varint(90); // unmapped
+        attr.string("mymod:bonus");
+        attr.f64(2.0);
+        attr.varint(0);
+        attr.varint(0);
+        attr.bool(true);
+
+        // 2. POTION_CONTENTS (31) with unmapped potion + unmapped mob effect
+        let mut pot = Writer::new();
+        pot.bool(true);
+        pot.varint(91); // unmapped potion
+        pot.bool(false); // color
+        pot.varint(1); // 1 effect
+        pot.varint(93); // unmapped mob effect
+        pot.varint(0); // amp
+        pot.varint(20); // duration
+        pot.bool(false); // ambient
+        pot.bool(true); // particles
+        pot.bool(true); // icon
+        pot.bool(false); // hidden
+
+        // 3. SUSPICIOUS_STEW_EFFECTS (32)
+        let mut stew = Writer::new();
+        stew.varint(1);
+        stew.varint(92); // unmapped
+        stew.varint(40);
+
+        // 4. BEES (54) with modded entity id
+        let mut bee_map = BTreeMap::new();
+        bee_map.insert("id".to_owned(), NbtValue::String("mymod:firefly".to_owned()));
+        let mut bees = Writer::new();
+        bees.varint(1);
+        write_nbt_value(&mut bees, &NbtValue::Compound(bee_map));
+        bees.varint(10);
+        bees.varint(20);
+
+        let slot = make_slot_bytes(
+            1,
+            &[(12, &attr.data), (31, &pot.data), (32, &stew.data), (54, &bees.data)],
+            &[],
+        );
+        let mut r = Reader::new(&slot);
+        let mut w = Writer::new();
+        assert!(translate_slot_767_to_777(&mut r, &mut w, &remap, &reg).unwrap());
+        assert_eq!(r.remaining(), 0);
+
+        assert!(diag::count("dropped_item_attribute", "mymod:mana") >= 1);
+        assert!(diag::count("dropped_potion", "mymod:elixir") >= 1);
+        assert!(diag::count("dropped_stew_effect", "mymod:glow") >= 1);
+        assert!(diag::count("dropped_mob_effect", "mymod:chill") >= 1);
+        assert!(diag::count("dropped_typed_entity_data", "entity:mymod:firefly") >= 1);
     }
 }

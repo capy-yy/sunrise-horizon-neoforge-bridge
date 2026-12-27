@@ -284,11 +284,34 @@ impl NeoForgeNegotiator {
         const MAX_SPLIT_PACKET_SIZE: usize = 8 * 1_048_576;
 
         let mut r = Reader::new(body);
-        let len = r.count(1_048_577)?;
+        let len = match r.count(1_048_577) {
+            Ok(len) => len,
+            Err(err) => {
+                self.split_buf.clear();
+                self.split_active = false;
+                return Err(err);
+            }
+        };
         if len < 2 {
+            self.split_buf.clear();
+            self.split_active = false;
             return Err(WireError::LimitExceeded("empty neoforge:split fragment"));
         }
-        let part = r.bytes(len)?;
+        let part = match r.bytes(len) {
+            Ok(part) => part,
+            Err(err) => {
+                self.split_buf.clear();
+                self.split_active = false;
+                return Err(err);
+            }
+        };
+        if r.remaining() != 0 {
+            self.split_buf.clear();
+            self.split_active = false;
+            return Err(WireError::LimitExceeded(
+                "trailing bytes in neoforge:split fragment",
+            ));
+        }
         let marker = part[0];
         let content = &part[1..];
 
@@ -338,7 +361,11 @@ impl NeoForgeNegotiator {
                 let assembled = std::mem::take(&mut self.split_buf);
                 Ok(PayloadOutcome::ReassembledPacket(assembled))
             }
-            _ => Err(WireError::LimitExceeded("unknown neoforge:split marker")),
+            _ => {
+                self.split_buf.clear();
+                self.split_active = false;
+                Err(WireError::LimitExceeded("unknown neoforge:split marker"))
+            }
         }
     }
 }
@@ -520,7 +547,8 @@ pub fn parse_frozen_registry_snapshot(
             "minecraft:painting_variant" => remap.record_painting_variant(numeric_id, entry_name),
             "minecraft:cat_variant" => remap.record_cat_variant(numeric_id, entry_name),
             "minecraft:frog_variant" => remap.record_frog_variant(numeric_id, entry_name),
-            "minecraft:enchantment" => remap.record_enchantment(numeric_id, entry_name),
+            // `minecraft:enchantment` is synced via Configuration `REGISTRY_DATA` (dynamic registry).
+            "minecraft:enchantment" => {}
             "minecraft:entity_data_serializer" => {
                 remap.record_entity_data_serializer(numeric_id, entry_name);
             }
@@ -849,7 +877,67 @@ mod tests {
         assert_eq!(remap.remap_painting_variant_holder(4), Some(4)); // id 3 -> holder 4
         assert_eq!(remap.remap_cat_variant(4), Some(8)); // siamese -> 777 id 8
         assert_eq!(remap.remap_frog_variant(5), Some(0)); // cold -> 777 id 0
-        assert_eq!(remap.enchantment_name(6), Some("minecraft:sharpness"));
+        // `minecraft:enchantment` is `REGISTRY_DATA`-synced, not read from frozen_registry.
+        assert_eq!(remap.enchantment_name(6), None);
+        remap.record_synced_registry(
+            "minecraft:enchantment",
+            vec!["minecraft:sharpness".to_owned()],
+        );
+        assert_eq!(remap.enchantment_name(0), Some("minecraft:sharpness"));
         assert_eq!(remap.entity_data_serializer_name(7), Some("mymod:vec"));
+    }
+
+    fn make_split_part(marker: u8, content: &[u8], trailing: &[u8]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.varint((1 + content.len()) as i32);
+        w.u8(marker);
+        w.bytes(content);
+        w.bytes(trailing);
+        w.data
+    }
+
+    #[test]
+    fn split_reassembly_resets_state_on_unknown_marker() {
+        let mut neg = NeoForgeNegotiator::new();
+        neg.feed_split_part(&make_split_part(1, b"abc", &[]))
+            .unwrap();
+        assert!(neg.split_active);
+        assert_eq!(neg.split_buf, b"abc");
+
+        let err = neg
+            .feed_split_part(&make_split_part(9, b"x", &[]))
+            .unwrap_err();
+        assert_eq!(err, WireError::LimitExceeded("unknown neoforge:split marker"));
+        assert!(!neg.split_active);
+        assert!(neg.split_buf.is_empty());
+
+        // Subsequent middle fragment must fail instead of appending to stale state.
+        assert!(neg
+            .feed_split_part(&make_split_part(0, b"def", &[]))
+            .is_err());
+
+        // Fresh First + Last sequence reassembles cleanly without stale "abc".
+        neg.feed_split_part(&make_split_part(1, b"hi", &[]))
+            .unwrap();
+        let out = neg
+            .feed_split_part(&make_split_part(2, b"!", &[]))
+            .unwrap();
+        assert_eq!(out, PayloadOutcome::ReassembledPacket(b"hi!".to_vec()));
+    }
+
+    #[test]
+    fn split_reassembly_rejects_trailing_bytes_and_resets_state() {
+        let mut neg = NeoForgeNegotiator::new();
+        neg.feed_split_part(&make_split_part(1, b"abc", &[]))
+            .unwrap();
+        let err = neg
+            .feed_split_part(&make_split_part(2, b"def", &[0xEE]))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            WireError::LimitExceeded("trailing bytes in neoforge:split fragment")
+        );
+        assert!(!neg.split_active);
+        assert!(neg.split_buf.is_empty());
     }
 }

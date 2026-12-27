@@ -317,6 +317,204 @@ pub struct BlockMapContext<'a> {
     pub properties: &'a [(String, String)],
 }
 
+/// Property definition for a modded block state used to compute state counts and decode
+/// mixed-radix `state_offset` values into [`BlockMapContext::properties`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BlockStatePropertyDef {
+    /// Block-state property name (e.g. `"facing"`, `"waterlogged"`, `"type"`).
+    pub name: String,
+    /// Ordered allowed values matching Minecraft's `StateDefinition` registration order
+    /// (first property varies slowest, last property varies fastest).
+    pub values: Vec<String>,
+}
+
+impl BlockStatePropertyDef {
+    /// Construct a new block-state property definition.
+    pub fn new(
+        name: impl Into<String>,
+        values: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            values: values.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// Context passed to [`BlockEntityTranslator`] for `BLOCK_ENTITY_DATA` and chunk-load block entities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BlockEntityContext<'a> {
+    /// Original `"namespace:path"` block entity type identifier (or `"unknown:block_entity_<id>"`).
+    pub resource_id: &'a str,
+    /// Raw `767` wire `minecraft:block_entity_type` ID.
+    pub wire_type_id: i32,
+    /// World block position `(x, y, z)`.
+    pub position: (i32, i32, i32),
+    /// Unnamed-root `767` network NBT bytes.
+    pub raw_nbt: &'a [u8],
+    /// Active session metadata when invoked during Play packet translation.
+    pub session: Option<&'a SessionInfo>,
+}
+
+/// Translated Sunrise `26.3` (`777`) block entity returned by a [`BlockEntityTranslator`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TranslatedBlockEntity {
+    /// Target `777` `minecraft:block_entity_type` ID.
+    pub type_id_777: i32,
+    /// Unnamed-root `777` network NBT compound bytes (empty slice encodes an empty compound).
+    pub nbt_777: Vec<u8>,
+}
+
+impl TranslatedBlockEntity {
+    /// Construct a new [`TranslatedBlockEntity`].
+    pub fn new(type_id_777: i32, nbt_777: Vec<u8>) -> Self {
+        Self {
+            type_id_777,
+            nbt_777,
+        }
+    }
+}
+
+/// Context passed to [`MenuMapper`] for `OPEN_SCREEN` and `neoforge:advanced_open_screen`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MenuMapContext<'a> {
+    /// Original `"namespace:path"` menu type identifier (or `"unknown:menu_<id>"`).
+    pub resource_id: &'a str,
+    /// Raw `767` wire `minecraft:menu` ID.
+    pub menu_id_767: i32,
+    /// Container window ID.
+    pub container_id: i32,
+    /// Optional extra payload bytes from `neoforge:advanced_open_screen` (`None` for vanilla `OPEN_SCREEN`).
+    pub extra_data: Option<&'a [u8]>,
+    /// Active session metadata when invoked during Play packet translation.
+    pub session: Option<&'a SessionInfo>,
+}
+
+/// Translated Sunrise `26.3` (`777`) menu mapping returned by a [`MenuMapper`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MappedMenu {
+    /// Target `777` `minecraft:menu` ID.
+    pub menu_id_777: i32,
+    /// Optional plain-text title replacing the server-supplied screen title.
+    pub title_override: Option<String>,
+}
+
+impl MappedMenu {
+    /// Construct a new [`MappedMenu`] targeting `menu_id_777`.
+    pub fn new(menu_id_777: i32) -> Self {
+        Self {
+            menu_id_777,
+            title_override: None,
+        }
+    }
+
+    /// Replace the screen title with plain text `title`.
+    pub fn with_title_override(mut self, title: impl Into<String>) -> Self {
+        self.title_override = Some(title.into());
+        self
+    }
+}
+
+/// A single encoded Sunrise `26.3` (`777`) `SynchedEntityData` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EntityMetadataEntry777 {
+    /// Accessor index (`0..=254`; `0xFF` is reserved as the end-of-data sentinel).
+    pub index: u8,
+    /// `777` `EntityDataSerializers` ID.
+    pub serializer_id: i32,
+    /// Serialized `777` entry value bytes (excluding index and serializer ID header).
+    pub value: Vec<u8>,
+}
+
+impl EntityMetadataEntry777 {
+    /// Construct a new encoded `777` entity metadata entry.
+    pub fn new(index: u8, serializer_id: i32, value: Vec<u8>) -> Self {
+        Self {
+            index,
+            serializer_id,
+            value,
+        }
+    }
+}
+
+/// Result returned by an [`EntityDataSerializerDecoder`] for a modded `1.21.1` entity data serializer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DecodedEntityDataSerializer {
+    /// Exact number of wire bytes consumed from the serializer value slice.
+    pub consumed: usize,
+    /// Zero or more translated Sunrise `26.3` (`777`) metadata entries to emit.
+    pub translated: Vec<EntityMetadataEntry777>,
+}
+
+impl DecodedEntityDataSerializer {
+    /// Consume `consumed` bytes without emitting any `777` metadata entry.
+    pub fn skip(consumed: usize) -> Self {
+        Self {
+            consumed,
+            translated: Vec::new(),
+        }
+    }
+
+    /// Consume `consumed` bytes and emit one translated `777` metadata entry.
+    pub fn translate(consumed: usize, index: u8, serializer_id: i32, value: Vec<u8>) -> Self {
+        Self {
+            consumed,
+            translated: vec![EntityMetadataEntry777::new(index, serializer_id, value)],
+        }
+    }
+
+    /// Consume `consumed` bytes and emit multiple translated `777` metadata entries.
+    pub fn translate_many(consumed: usize, translated: Vec<EntityMetadataEntry777>) -> Self {
+        Self {
+            consumed,
+            translated,
+        }
+    }
+}
+
+/// Context passed to [`EntityMetadataTranslator`] for each decoded `SET_ENTITY_DATA` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EntityMetadataContext<'a> {
+    /// Original `"namespace:path"` entity type identifier when known.
+    pub entity_resource_id: Option<&'a str>,
+    /// Network entity ID.
+    pub entity_id: i32,
+    /// Raw `767` entity type ID when tracked from `ADD_ENTITY`.
+    pub entity_type_767: Option<i32>,
+    /// Whether this entity was spawned through a placeholder/modded entity mapping.
+    pub is_placeholder: bool,
+    /// Raw `767` metadata accessor index.
+    pub index_767: u8,
+    /// Raw `767` `EntityDataSerializers` ID.
+    pub serializer_id_767: i32,
+    /// Serializer resource name from `neoforge:frozen_registry`, if recorded.
+    pub serializer_name: Option<&'a str>,
+    /// Raw `767` wire bytes of this entry's value payload.
+    pub raw_value_767: &'a [u8],
+    /// Active session metadata when invoked during Play packet translation.
+    pub session: Option<&'a SessionInfo>,
+}
+
+/// Action returned by an [`EntityMetadataTranslator`] for a decoded `SET_ENTITY_DATA` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EntityMetadataAction {
+    /// Keep the bridge's default translated output for this entry.
+    Default,
+    /// Drop this metadata entry.
+    Drop,
+    /// Emit zero or more custom `777` metadata entries instead of the default output.
+    Replace(Vec<EntityMetadataEntry777>),
+}
+
 /// Context passed to [`ContextualEntityMapper`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -453,11 +651,23 @@ pub type BlockMapper = Arc<dyn Fn(&str) -> Option<u32> + Send + Sync + 'static>;
 pub type ContextualBlockMapper =
     Arc<dyn Fn(&BlockMapContext<'_>) -> Option<u32> + Send + Sync + 'static>;
 pub type BlockStateCounter = Arc<dyn Fn(&str) -> Option<u32> + Send + Sync + 'static>;
+pub type BlockStateSchemaProvider =
+    Arc<dyn Fn(&str) -> Option<Vec<BlockStatePropertyDef>> + Send + Sync + 'static>;
+pub type BlockStatePropertyResolver =
+    Arc<dyn Fn(&str, u32) -> Option<Vec<(String, String)>> + Send + Sync + 'static>;
+pub type BlockEntityTranslator =
+    Arc<dyn Fn(&BlockEntityContext<'_>) -> Option<TranslatedBlockEntity> + Send + Sync + 'static>;
+pub type MenuMapper =
+    Arc<dyn Fn(&MenuMapContext<'_>) -> Option<MappedMenu> + Send + Sync + 'static>;
 pub type ItemMapper = Arc<dyn Fn(&str) -> Option<i32> + Send + Sync + 'static>;
 pub type ExtendedItemMapper = Arc<dyn Fn(&str) -> Option<MappedItem> + Send + Sync + 'static>;
 pub type EntityMapper = Arc<dyn Fn(&str) -> Option<i32> + Send + Sync + 'static>;
 pub type ContextualEntityMapper =
     Arc<dyn Fn(&EntityMapContext<'_>) -> Option<i32> + Send + Sync + 'static>;
+pub type EntityDataSerializerDecoder =
+    Arc<dyn Fn(&str, &[u8]) -> Option<DecodedEntityDataSerializer> + Send + Sync + 'static>;
+pub type EntityMetadataTranslator =
+    Arc<dyn Fn(&EntityMetadataContext<'_>) -> EntityMetadataAction + Send + Sync + 'static>;
 pub type DataComponentDecoder =
     Arc<dyn Fn(&str, &[u8]) -> Option<DecodedComponent> + Send + Sync + 'static>;
 pub type ParticleOptionDecoder =
@@ -508,10 +718,22 @@ pub(crate) struct BridgeRegistry {
     block_mappers: BTreeMap<String, Vec<BlockMapper>>,
     contextual_block_mappers: BTreeMap<String, Vec<ContextualBlockMapper>>,
     block_state_counters: BTreeMap<String, Vec<BlockStateCounter>>,
+    block_state_schemas: BTreeMap<String, Vec<BlockStateSchemaProvider>>,
+    fallback_block_state_schemas: Vec<BlockStateSchemaProvider>,
+    block_state_property_resolvers: BTreeMap<String, Vec<BlockStatePropertyResolver>>,
+    fallback_block_state_property_resolvers: Vec<BlockStatePropertyResolver>,
+    block_entity_translators: BTreeMap<String, Vec<BlockEntityTranslator>>,
+    fallback_block_entity_translators: Vec<BlockEntityTranslator>,
+    menu_mappers: BTreeMap<String, Vec<MenuMapper>>,
+    fallback_menu_mappers: Vec<MenuMapper>,
     item_mappers: BTreeMap<String, Vec<ItemMapper>>,
     extended_item_mappers: BTreeMap<String, Vec<ExtendedItemMapper>>,
     entity_mappers: BTreeMap<String, Vec<EntityMapper>>,
     contextual_entity_mappers: BTreeMap<String, Vec<ContextualEntityMapper>>,
+    entity_data_serializer_decoders: BTreeMap<String, Vec<EntityDataSerializerDecoder>>,
+    fallback_entity_data_serializer_decoders: Vec<EntityDataSerializerDecoder>,
+    entity_metadata_translators: BTreeMap<String, Vec<EntityMetadataTranslator>>,
+    fallback_entity_metadata_translators: Vec<EntityMetadataTranslator>,
     fallback_block_mappers: Vec<BlockMapper>,
     fallback_contextual_block_mappers: Vec<ContextualBlockMapper>,
     fallback_item_mappers: Vec<ItemMapper>,
@@ -634,6 +856,107 @@ impl BridgeRegistry {
             .entry(namespace)
             .or_default()
             .push(counter);
+    }
+
+    pub(crate) fn register_block_state_schema(
+        &mut self,
+        namespace: String,
+        provider: BlockStateSchemaProvider,
+    ) {
+        self.block_state_schemas
+            .entry(namespace)
+            .or_default()
+            .push(provider);
+    }
+
+    pub(crate) fn register_fallback_block_state_schema(
+        &mut self,
+        provider: BlockStateSchemaProvider,
+    ) {
+        self.fallback_block_state_schemas.push(provider);
+    }
+
+    pub(crate) fn register_block_state_property_resolver(
+        &mut self,
+        namespace: String,
+        resolver: BlockStatePropertyResolver,
+    ) {
+        self.block_state_property_resolvers
+            .entry(namespace)
+            .or_default()
+            .push(resolver);
+    }
+
+    pub(crate) fn register_fallback_block_state_property_resolver(
+        &mut self,
+        resolver: BlockStatePropertyResolver,
+    ) {
+        self.fallback_block_state_property_resolvers.push(resolver);
+    }
+
+    pub(crate) fn register_block_entity_translator(
+        &mut self,
+        namespace: String,
+        translator: BlockEntityTranslator,
+    ) {
+        self.block_entity_translators
+            .entry(namespace)
+            .or_default()
+            .push(translator);
+    }
+
+    pub(crate) fn register_fallback_block_entity_translator(
+        &mut self,
+        translator: BlockEntityTranslator,
+    ) {
+        self.fallback_block_entity_translators.push(translator);
+    }
+
+    pub(crate) fn register_menu_mapper(&mut self, namespace: String, mapper: MenuMapper) {
+        self.menu_mappers
+            .entry(namespace)
+            .or_default()
+            .push(mapper);
+    }
+
+    pub(crate) fn register_fallback_menu_mapper(&mut self, mapper: MenuMapper) {
+        self.fallback_menu_mappers.push(mapper);
+    }
+
+    pub(crate) fn register_entity_data_serializer_decoder(
+        &mut self,
+        namespace: String,
+        decoder: EntityDataSerializerDecoder,
+    ) {
+        self.entity_data_serializer_decoders
+            .entry(namespace)
+            .or_default()
+            .push(decoder);
+    }
+
+    pub(crate) fn register_fallback_entity_data_serializer_decoder(
+        &mut self,
+        decoder: EntityDataSerializerDecoder,
+    ) {
+        self.fallback_entity_data_serializer_decoders.push(decoder);
+    }
+
+    pub(crate) fn register_entity_metadata_translator(
+        &mut self,
+        namespace: String,
+        translator: EntityMetadataTranslator,
+    ) {
+        self.entity_metadata_translators
+            .entry(namespace)
+            .or_default()
+            .push(translator);
+    }
+
+    pub(crate) fn register_fallback_entity_metadata_translator(
+        &mut self,
+        translator: EntityMetadataTranslator,
+    ) {
+        self.fallback_entity_metadata_translators.push(translator);
     }
 
     pub(crate) fn register_item_mapper(&mut self, namespace: String, mapper: ItemMapper) {
@@ -897,13 +1220,116 @@ impl BridgeRegistry {
     }
 
     /// How many block states a modded block (`"namespace:path"`) has on the server, from the
-    /// first counter of its namespace that knows the block.
+    /// first counter or schema provider that knows the block.
     pub(crate) fn count_block_states(&self, resource_id: &str) -> Option<u32> {
-        let (ns, _) = resource_id.split_once(':')?;
-        self.block_state_counters
-            .get(ns)?
+        if let Some((ns, _)) = resource_id.split_once(':') {
+            if let Some(counters) = self.block_state_counters.get(ns) {
+                if let Some(count) = counters.iter().find_map(|counter| counter(resource_id)) {
+                    return Some(count);
+                }
+            }
+            if let Some(schemas) = self.block_state_schemas.get(ns) {
+                if let Some(count) = schemas
+                    .iter()
+                    .find_map(|provider| provider(resource_id).and_then(|s| block_state_schema_count(&s)))
+                {
+                    return Some(count);
+                }
+            }
+        }
+        self.fallback_block_state_schemas
             .iter()
-            .find_map(|counter| counter(resource_id))
+            .find_map(|provider| provider(resource_id).and_then(|s| block_state_schema_count(&s)))
+    }
+
+    /// Resolve block-state `(property, value)` pairs for a modded block offset:
+    /// namespace property resolvers -> namespace schemas -> fallback property resolvers -> fallback schemas.
+    pub(crate) fn resolve_block_state_properties(
+        &self,
+        resource_id: &str,
+        state_offset: u32,
+    ) -> Vec<(String, String)> {
+        if let Some((ns, _)) = resource_id.split_once(':') {
+            if let Some(resolvers) = self.block_state_property_resolvers.get(ns) {
+                for resolver in resolvers {
+                    if let Some(props) = resolver(resource_id, state_offset) {
+                        return props;
+                    }
+                }
+            }
+            if let Some(schemas) = self.block_state_schemas.get(ns) {
+                for provider in schemas {
+                    if let Some(props) = provider(resource_id)
+                        .and_then(|schema| decode_block_state_schema(&schema, state_offset))
+                    {
+                        return props;
+                    }
+                }
+            }
+        }
+        for resolver in &self.fallback_block_state_property_resolvers {
+            if let Some(props) = resolver(resource_id, state_offset) {
+                return props;
+            }
+        }
+        for provider in &self.fallback_block_state_schemas {
+            if let Some(props) = provider(resource_id)
+                .and_then(|schema| decode_block_state_schema(&schema, state_offset))
+            {
+                return props;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Invoke namespace-scoped block-entity translators for `ctx.resource_id`.
+    pub(crate) fn translate_block_entity_namespace(
+        &self,
+        ctx: &BlockEntityContext<'_>,
+    ) -> Option<TranslatedBlockEntity> {
+        let (ns, _) = ctx.resource_id.split_once(':')?;
+        let translators = self.block_entity_translators.get(ns)?;
+        for translator in translators {
+            if let Some(translated) = translator(ctx) {
+                return Some(translated);
+            }
+        }
+        None
+    }
+
+    /// Invoke fallback block-entity translators when no vanilla or namespace translator handled `ctx`.
+    pub(crate) fn translate_block_entity_fallback(
+        &self,
+        ctx: &BlockEntityContext<'_>,
+    ) -> Option<TranslatedBlockEntity> {
+        for translator in &self.fallback_block_entity_translators {
+            if let Some(translated) = translator(ctx) {
+                return Some(translated);
+            }
+        }
+        None
+    }
+
+    /// Invoke namespace-scoped menu mappers for `ctx.resource_id`.
+    pub(crate) fn map_menu_namespace(&self, ctx: &MenuMapContext<'_>) -> Option<MappedMenu> {
+        let (ns, _) = ctx.resource_id.split_once(':')?;
+        let mappers = self.menu_mappers.get(ns)?;
+        for mapper in mappers {
+            if let Some(mapped) = mapper(ctx) {
+                return Some(mapped);
+            }
+        }
+        None
+    }
+
+    /// Invoke fallback menu mappers when no vanilla or namespace mapper handled `ctx`.
+    pub(crate) fn map_menu_fallback(&self, ctx: &MenuMapContext<'_>) -> Option<MappedMenu> {
+        for mapper in &self.fallback_menu_mappers {
+            if let Some(mapped) = mapper(ctx) {
+                return Some(mapped);
+            }
+        }
+        None
     }
 
     /// Resolve a modded item identifier with full metadata and whether it came from a fallback mapper:
@@ -1001,6 +1427,60 @@ impl BridgeRegistry {
             }
         }
         None
+    }
+
+    /// Decode or skip a modded `1.21.1` `EntityDataSerializers` payload by `"namespace:path"`.
+    pub(crate) fn decode_entity_data_serializer(
+        &self,
+        resource_id: &str,
+        remaining: &[u8],
+    ) -> Option<DecodedEntityDataSerializer> {
+        if let Some((ns, _)) = resource_id.split_once(':') {
+            if let Some(decoders) = self.entity_data_serializer_decoders.get(ns) {
+                for decoder in decoders {
+                    if let Some(decoded) = decoder(resource_id, remaining) {
+                        return Some(decoded);
+                    }
+                }
+            }
+        }
+        for fallback in &self.fallback_entity_data_serializer_decoders {
+            if let Some(decoded) = fallback(resource_id, remaining) {
+                return Some(decoded);
+            }
+        }
+        None
+    }
+
+    /// Return whether any entity metadata translator hook is registered.
+    pub(crate) fn has_entity_metadata_translators(&self) -> bool {
+        !self.entity_metadata_translators.is_empty()
+            || !self.fallback_entity_metadata_translators.is_empty()
+    }
+
+    /// Invoke entity metadata translators (namespace-scoped first, then fallback) until one
+    /// returns a non-[`EntityMetadataAction::Default`] decision.
+    pub(crate) fn translate_entity_metadata(
+        &self,
+        ctx: &EntityMetadataContext<'_>,
+    ) -> EntityMetadataAction {
+        if let Some((ns, _)) = ctx.entity_resource_id.and_then(|id| id.split_once(':')) {
+            if let Some(translators) = self.entity_metadata_translators.get(ns) {
+                for translator in translators {
+                    let action = translator(ctx);
+                    if action != EntityMetadataAction::Default {
+                        return action;
+                    }
+                }
+            }
+        }
+        for fallback in &self.fallback_entity_metadata_translators {
+            let action = fallback(ctx);
+            if action != EntityMetadataAction::Default {
+                return action;
+            }
+        }
+        EntityMetadataAction::Default
     }
 
     /// Decode or skip a modded `1.21.1` data component payload by `"namespace:path"`.
@@ -1163,6 +1643,38 @@ impl BridgeRegistry {
     }
 }
 
+fn block_state_schema_count(schema: &[BlockStatePropertyDef]) -> Option<u32> {
+    let mut total = 1u32;
+    for prop in schema {
+        let len = u32::try_from(prop.values.len()).ok()?;
+        if len == 0 {
+            return None;
+        }
+        total = total.checked_mul(len)?;
+    }
+    Some(total)
+}
+
+/// Decode a zero-based `state_offset` using Minecraft's `StateDefinition` mixed-radix order
+/// (first property varies slowest, last property varies fastest).
+fn decode_block_state_schema(
+    schema: &[BlockStatePropertyDef],
+    offset: u32,
+) -> Option<Vec<(String, String)>> {
+    let mut rem = offset;
+    let mut out = vec![(String::new(), String::new()); schema.len()];
+    for (idx, prop) in schema.iter().enumerate().rev() {
+        let radix = u32::try_from(prop.values.len()).ok()?;
+        if radix == 0 {
+            return None;
+        }
+        let val_idx = (rem % radix) as usize;
+        rem /= radix;
+        out[idx] = (prop.name.clone(), prop.values[val_idx].clone());
+    }
+    (rem == 0).then_some(out)
+}
+
 /// Each filter runs in registration order over all current packets matching `target_id`.
 fn run_filters_multi(
     filters: &[RegisteredPacketFilter],
@@ -1323,6 +1835,134 @@ where
 {
     if let Ok(mut guard) = global_registry().write() {
         guard.register_block_state_counter(namespace.into(), Arc::new(counter));
+    }
+}
+
+/// Register a namespace-scoped block-state property schema provider used to compute state counts
+/// and decode `state_offset` values into [`BlockMapContext::properties`].
+pub fn register_block_state_schema<F>(namespace: impl Into<String>, provider: F)
+where
+    F: Fn(&str) -> Option<Vec<BlockStatePropertyDef>> + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_block_state_schema(namespace.into(), Arc::new(provider));
+    }
+}
+
+/// Register a fallback block-state property schema provider.
+pub fn register_fallback_block_state_schema<F>(provider: F)
+where
+    F: Fn(&str) -> Option<Vec<BlockStatePropertyDef>> + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_fallback_block_state_schema(Arc::new(provider));
+    }
+}
+
+/// Register a namespace-scoped resolver converting `(resource_id, state_offset)` into
+/// [`BlockMapContext::properties`].
+pub fn register_block_state_property_resolver<F>(namespace: impl Into<String>, resolver: F)
+where
+    F: Fn(&str, u32) -> Option<Vec<(String, String)>> + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_block_state_property_resolver(namespace.into(), Arc::new(resolver));
+    }
+}
+
+/// Register a fallback resolver converting `(resource_id, state_offset)` into
+/// [`BlockMapContext::properties`].
+pub fn register_fallback_block_state_property_resolver<F>(resolver: F)
+where
+    F: Fn(&str, u32) -> Option<Vec<(String, String)>> + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_fallback_block_state_property_resolver(Arc::new(resolver));
+    }
+}
+
+/// Register a namespace-scoped block-entity NBT translator invoked for `BLOCK_ENTITY_DATA`
+/// and chunk-load block entities.
+pub fn register_block_entity_translator<F>(namespace: impl Into<String>, translator: F)
+where
+    F: Fn(&BlockEntityContext<'_>) -> Option<TranslatedBlockEntity> + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_block_entity_translator(namespace.into(), Arc::new(translator));
+    }
+}
+
+/// Register a fallback block-entity NBT translator invoked only when no vanilla mapping or
+/// namespace-scoped translator handled the block entity.
+pub fn register_fallback_block_entity_translator<F>(translator: F)
+where
+    F: Fn(&BlockEntityContext<'_>) -> Option<TranslatedBlockEntity> + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_fallback_block_entity_translator(Arc::new(translator));
+    }
+}
+
+/// Register a namespace-scoped menu mapper invoked for `OPEN_SCREEN` and
+/// `neoforge:advanced_open_screen`.
+pub fn register_menu_mapper<F>(namespace: impl Into<String>, mapper: F)
+where
+    F: Fn(&MenuMapContext<'_>) -> Option<MappedMenu> + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_menu_mapper(namespace.into(), Arc::new(mapper));
+    }
+}
+
+/// Register a fallback menu mapper invoked only when no vanilla mapping or namespace-scoped
+/// mapper handled the menu.
+pub fn register_fallback_menu_mapper<F>(mapper: F)
+where
+    F: Fn(&MenuMapContext<'_>) -> Option<MappedMenu> + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_fallback_menu_mapper(Arc::new(mapper));
+    }
+}
+
+/// Register a namespace-scoped `1.21.1` `EntityDataSerializers` decoder/skipper hook so modded
+/// serializers do not truncate trailing vanilla metadata entries.
+pub fn register_entity_data_serializer_decoder<F>(namespace: impl Into<String>, decoder: F)
+where
+    F: Fn(&str, &[u8]) -> Option<DecodedEntityDataSerializer> + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_entity_data_serializer_decoder(namespace.into(), Arc::new(decoder));
+    }
+}
+
+/// Register a fallback `1.21.1` `EntityDataSerializers` decoder/skipper hook.
+pub fn register_fallback_entity_data_serializer_decoder<F>(decoder: F)
+where
+    F: Fn(&str, &[u8]) -> Option<DecodedEntityDataSerializer> + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_fallback_entity_data_serializer_decoder(Arc::new(decoder));
+    }
+}
+
+/// Register a namespace-scoped typed `SET_ENTITY_DATA` metadata translator hook.
+pub fn register_entity_metadata_translator<F>(namespace: impl Into<String>, translator: F)
+where
+    F: Fn(&EntityMetadataContext<'_>) -> EntityMetadataAction + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_entity_metadata_translator(namespace.into(), Arc::new(translator));
+    }
+}
+
+/// Register a fallback typed `SET_ENTITY_DATA` metadata translator hook.
+pub fn register_fallback_entity_metadata_translator<F>(translator: F)
+where
+    F: Fn(&EntityMetadataContext<'_>) -> EntityMetadataAction + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_fallback_entity_metadata_translator(Arc::new(translator));
     }
 }
 
@@ -1801,12 +2441,13 @@ mod tests {
                 (ctx.resource_id == "ctxmod:slab" && ctx.state_offset == Some(1)).then_some(4321)
             }),
         );
+        let props = vec![("axis".to_owned(), "y".to_owned())];
         let block_ctx = BlockMapContext {
             resource_id: "ctxmod:slab",
             raw_state_id: 27_001,
             state_offset: Some(1),
             state_count: Some(2),
-            properties: &[],
+            properties: &props,
         };
         assert_eq!(reg.map_block_with_context(&block_ctx), Some(4321));
 
@@ -1845,5 +2486,121 @@ mod tests {
         reg.fire_on_start_configuration(&a);
         assert_eq!(respawns.load(Ordering::SeqCst), 1);
         assert_eq!(reconfigs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn new_extension_hooks_resolve_schemas_block_entities_menus_and_metadata() {
+        let mut reg = BridgeRegistry::new();
+
+        // Mixed-radix block-state schema: axis (3) x waterlogged (2) = 6 states.
+        reg.register_block_state_schema(
+            "chem".to_owned(),
+            Arc::new(|id| {
+                (id == "chem:pipe").then(|| {
+                    vec![
+                        BlockStatePropertyDef::new("axis", ["x", "y", "z"]),
+                        BlockStatePropertyDef::new("waterlogged", ["false", "true"]),
+                    ]
+                })
+            }),
+        );
+        assert_eq!(reg.count_block_states("chem:pipe"), Some(6));
+        assert_eq!(
+            reg.resolve_block_state_properties("chem:pipe", 3),
+            vec![
+                ("axis".to_owned(), "y".to_owned()),
+                ("waterlogged".to_owned(), "true".to_owned()),
+            ]
+        );
+        assert!(reg.resolve_block_state_properties("chem:pipe", 6).is_empty());
+
+        // Block-entity translator precedence: namespace before fallback.
+        reg.register_fallback_block_entity_translator(Arc::new(|_| {
+            Some(TranslatedBlockEntity::new(9, vec![0x0A, 0x00]))
+        }));
+        reg.register_block_entity_translator(
+            "chem".to_owned(),
+            Arc::new(|ctx| {
+                (ctx.resource_id == "chem:tank" && ctx.position == (1, 64, -2))
+                    .then(|| TranslatedBlockEntity::new(1, vec![0x0A, 0x00]))
+            }),
+        );
+        let be_ctx = BlockEntityContext {
+            resource_id: "chem:tank",
+            wire_type_id: 50,
+            position: (1, 64, -2),
+            raw_nbt: &[0x0A, 0x00],
+            session: None,
+        };
+        assert_eq!(
+            reg.translate_block_entity_namespace(&be_ctx)
+                .map(|t| t.type_id_777),
+            Some(1)
+        );
+        assert_eq!(
+            reg.translate_block_entity_fallback(&be_ctx)
+                .map(|t| t.type_id_777),
+            Some(9)
+        );
+
+        // Menu mapper precedence and extra data visibility.
+        reg.register_menu_mapper(
+            "chem".to_owned(),
+            Arc::new(|ctx| {
+                (ctx.resource_id == "chem:mixer" && ctx.extra_data == Some(&[1, 2]))
+                    .then(|| MappedMenu::new(2).with_title_override("Mixer"))
+            }),
+        );
+        let menu_ctx = MenuMapContext {
+            resource_id: "chem:mixer",
+            menu_id_767: 30,
+            container_id: 4,
+            extra_data: Some(&[1, 2]),
+            session: None,
+        };
+        assert_eq!(
+            reg.map_menu_namespace(&menu_ctx),
+            Some(MappedMenu::new(2).with_title_override("Mixer"))
+        );
+
+        // Entity data serializer decoder and typed metadata translator.
+        reg.register_entity_data_serializer_decoder(
+            "chem".to_owned(),
+            Arc::new(|name, bytes| {
+                (name == "chem:vec2" && bytes.len() >= 2)
+                    .then(|| DecodedEntityDataSerializer::skip(2))
+            }),
+        );
+        assert_eq!(
+            reg.decode_entity_data_serializer("chem:vec2", &[7, 8, 9]),
+            Some(DecodedEntityDataSerializer::skip(2))
+        );
+        assert!(!reg.has_entity_metadata_translators());
+        reg.register_entity_metadata_translator(
+            "chem".to_owned(),
+            Arc::new(|ctx| {
+                if ctx.index_767 == 9 {
+                    EntityMetadataAction::Drop
+                } else {
+                    EntityMetadataAction::Default
+                }
+            }),
+        );
+        assert!(reg.has_entity_metadata_translators());
+        let meta_ctx = EntityMetadataContext {
+            entity_resource_id: Some("chem:drone"),
+            entity_id: 5,
+            entity_type_767: Some(200),
+            is_placeholder: true,
+            index_767: 9,
+            serializer_id_767: 1,
+            serializer_name: None,
+            raw_value_767: &[1],
+            session: None,
+        };
+        assert_eq!(
+            reg.translate_entity_metadata(&meta_ctx),
+            EntityMetadataAction::Drop
+        );
     }
 }

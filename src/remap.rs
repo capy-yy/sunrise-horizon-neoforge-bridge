@@ -93,7 +93,6 @@ pub struct RemapTable {
     painting_variant_ids: HashMap<i32, String>,
     cat_variant_ids: HashMap<i32, String>,
     frog_variant_ids: HashMap<i32, String>,
-    enchantment_ids: HashMap<i32, String>,
     entity_data_serializer_ids: HashMap<i32, String>,
     consume_effect_type_ids: HashMap<i32, String>,
     stat_type_ids: HashMap<i32, String>,
@@ -219,10 +218,6 @@ impl RemapTable {
 
     pub fn record_frog_variant(&mut self, numeric_id: i32, resource_id: String) {
         self.frog_variant_ids.insert(numeric_id, resource_id);
-    }
-
-    pub fn record_enchantment(&mut self, numeric_id: i32, resource_id: String) {
-        self.enchantment_ids.insert(numeric_id, resource_id);
     }
 
     pub fn record_entity_data_serializer(&mut self, numeric_id: i32, resource_id: String) {
@@ -385,27 +380,38 @@ impl RemapTable {
     }
 
     /// Resolve a NeoForge 767 block state ID to a Sunrise 777 block state ID.
+    ///
+    /// Returns `0` (`minecraft:air`) with a deduplicated diagnostic warning when no mapper claims
+    /// a modded or unmapped block state, preventing raw `767` IDs from leaking onto the `777` wire.
     pub fn remap_block_state(&self, state_id: u32, registry: &BridgeRegistry) -> u32 {
         if let Some(&default_767) = self.shifted_vanilla_block_states.get(&state_id) {
-            return map_vanilla_block_state_767_to_777(default_767).unwrap_or(default_767);
+            return map_vanilla_block_state_767_to_777(default_767).unwrap_or(0);
         }
         if state_id <= VANILLA_1_21_1_MAX_BLOCK_STATE_ID {
-            return map_vanilla_block_state_767_to_777(state_id).unwrap_or(state_id);
+            return map_vanilla_block_state_767_to_777(state_id).unwrap_or(0);
         }
         if let Some((res_id, offset, count)) = self.modded_block_of_state(state_id) {
             if !is_vanilla_id(res_id) {
+                let properties = registry.resolve_block_state_properties(res_id, offset);
                 let ctx = BlockMapContext {
                     resource_id: res_id,
                     raw_state_id: state_id,
                     state_offset: Some(offset),
                     state_count: Some(count),
-                    properties: &[],
+                    properties: &properties,
                 };
                 if let Some(mapped) = registry.map_block_with_context(&ctx) {
                     return mapped;
                 }
             }
-            return state_id;
+            diag::warn_once(
+                "unmapped_block_state",
+                res_id,
+                &format!(
+                    "unclaimed modded block '{res_id}' (state {state_id}) has no block mapper; falling back to minecraft:air (0)"
+                ),
+            );
+            return 0;
         }
         if let Some(ns) = self.single_modded_block_namespace() {
             let namespaced = format!("{ns}:block_state_{state_id}");
@@ -431,7 +437,18 @@ impl RemapTable {
         if let Some(mapped) = registry.map_block_with_context(&ctx) {
             return mapped;
         }
-        state_id
+        let diag_key = self
+            .single_modded_block_namespace()
+            .map(|ns| format!("{ns}:unmapped_state"))
+            .unwrap_or_else(|| "unknown:unmapped_state".to_owned());
+        diag::warn_once(
+            "unmapped_block_state",
+            &diag_key,
+            &format!(
+                "unclaimed modded block state {state_id} has no block mapper; falling back to minecraft:air (0)"
+            ),
+        );
+        0
     }
 
     /// Resolve a NeoForge 767 `minecraft:block` registry ID to a Sunrise 777 block registry ID.
@@ -621,8 +638,8 @@ impl RemapTable {
                 };
             }
             return EntityRemapOutcome {
-                id_777: entity_type_id,
-                is_placeholder: true,
+                id_777: -1,
+                is_placeholder: false,
                 is_mapped: false,
             };
         }
@@ -652,7 +669,7 @@ impl RemapTable {
             }
         }
         EntityRemapOutcome {
-            id_777: entity_type_id,
+            id_777: -1,
             is_placeholder: false,
             is_mapped: false,
         }
@@ -1026,16 +1043,60 @@ impl RemapTable {
         None
     }
 
-    /// Resolve the resource name of an enchantment ID (checking synced `RegistryData` first,
-    /// then `neoforge:frozen_registry`).
+    /// Resolve the resource name of a `767` `minecraft:menu` ID.
+    pub fn menu_resource_name(&self, menu_id: i32) -> Option<String> {
+        if let Some(name) = self.menu_ids.get(&menu_id) {
+            return Some(name.clone());
+        }
+        vanilla_registries::vanilla_menu_767_name(menu_id)
+    }
+
+    /// Resolve the resource name of a recorded `767` `minecraft:attribute` ID.
+    pub fn attribute_resource_name(&self, attr_id: i32) -> Option<&str> {
+        self.attribute_ids.get(&attr_id).map(String::as_str)
+    }
+
+    /// Resolve the resource name of a recorded `767` `minecraft:potion` ID.
+    pub fn potion_resource_name(&self, potion_id: i32) -> Option<&str> {
+        self.potion_ids.get(&potion_id).map(String::as_str)
+    }
+
+    /// Resolve the resource name of a recorded `767` `minecraft:mob_effect` ID.
+    pub fn mob_effect_resource_name(&self, effect_id: i32) -> Option<&str> {
+        self.mob_effect_ids.get(&effect_id).map(String::as_str)
+    }
+
+    /// Resolve the resource name of a recorded `767` `minecraft:villager_type` ID.
+    pub fn villager_type_resource_name(&self, id: i32) -> Option<&str> {
+        self.villager_type_ids.get(&id).map(String::as_str)
+    }
+
+    /// Resolve the resource name of a recorded `767` `minecraft:villager_profession` ID.
+    pub fn villager_profession_resource_name(&self, id: i32) -> Option<&str> {
+        self.villager_profession_ids.get(&id).map(String::as_str)
+    }
+
+    /// Resolve a NeoForge `767` `minecraft:game_event` ID, dropping non-vanilla frozen entries.
+    pub fn remap_game_event(&self, id: i32) -> Option<i32> {
+        remap_recorded_builtin_entry(&self.game_event_ids, "game_event", id)
+    }
+
+    /// Resolve a NeoForge `767` `minecraft:stat_type` ID, dropping non-vanilla frozen entries.
+    pub fn remap_stat_type(&self, id: i32) -> Option<i32> {
+        remap_recorded_builtin_entry(&self.stat_type_ids, "stat_type", id)
+    }
+
+    /// Resolve a NeoForge `767` `minecraft:consume_effect_type` ID, dropping non-vanilla frozen entries.
+    pub fn remap_consume_effect_type(&self, id: i32) -> Option<i32> {
+        remap_recorded_builtin_entry(&self.consume_effect_type_ids, "consume_effect_type", id)
+    }
+
+    /// Resolve the resource name of an enchantment ID from Configuration `RegistryData`.
     pub fn enchantment_name(&self, id: i32) -> Option<&str> {
         if id < 0 {
             return None;
         }
-        if let Some(name) = self.synced_enchantments.get(id as usize) {
-            return Some(name.as_str());
-        }
-        self.enchantment_ids.get(&id).map(String::as_str)
+        self.synced_enchantments.get(id as usize).map(String::as_str)
     }
 
     /// Resolve the resource name of a `767` `minecraft:entity_data_serializer` ID if known.
@@ -1058,6 +1119,23 @@ impl RemapTable {
         }
         sole
     }
+}
+
+fn remap_recorded_builtin_entry(
+    table: &HashMap<i32, String>,
+    registry_name: &str,
+    id: i32,
+) -> Option<i32> {
+    if id < 0 {
+        return None;
+    }
+    if let Some(res_id) = table.get(&id) {
+        if !is_vanilla_id(res_id) {
+            return None;
+        }
+        return vanilla_registries::runtime_entry_name_to_777(registry_name, res_id).or(Some(id));
+    }
+    Some(id)
 }
 
 fn remap_vanilla_registry_entry(
@@ -1359,11 +1437,68 @@ mod tests {
     }
 
     #[test]
-    fn leaves_unclaimed_modded_ids_untouched_without_fallback() {
+    fn unclaimed_modded_block_states_and_entities_fall_back_safely_without_raw_leaks() {
+        crate::diag::reset_key("unmapped_block_state", "create:cogwheel");
+        crate::diag::reset_key("unmapped_block_state", "unknown:unmapped_state");
+
         let mut table = RemapTable::new();
         table.record_block_state(30_000, "create:cogwheel".into());
+        table.record_entity(200, "create:contraption".into());
         let reg = BridgeRegistry::new();
-        assert_eq!(table.remap_block_state(30_000, &reg), 30_000);
+
+        assert_eq!(table.remap_block_state(30_000, &reg), 0);
+        assert_eq!(table.remap_block_state(35_000, &reg), 0);
+        assert!(crate::diag::count("unmapped_block_state", "create:cogwheel") >= 1);
+        assert!(crate::diag::count("unmapped_block_state", "unknown:unmapped_state") >= 1);
+
+        let ent = table.remap_entity_with_context(200, None, Some(42), &reg);
+        assert!(!ent.is_mapped);
+        assert!(!ent.is_placeholder);
+        assert_eq!(ent.id_777, -1);
+
+        let unknown_ent = table.remap_entity_with_context(250, None, Some(43), &reg);
+        assert!(!unknown_ent.is_mapped);
+        assert_eq!(unknown_ent.id_777, -1);
+    }
+
+    #[test]
+    fn schema_populates_block_map_context_properties_and_counts_states() {
+        let mut reg = BridgeRegistry::new();
+        reg.register_block_state_schema(
+            "create".into(),
+            Arc::new(|id| {
+                (id == "create:pipe").then(|| {
+                    vec![
+                        crate::api::BlockStatePropertyDef::new("axis", ["x", "y", "z"]),
+                        crate::api::BlockStatePropertyDef::new("waterlogged", ["false", "true"]),
+                    ]
+                })
+            }),
+        );
+        reg.register_contextual_block_mapper(
+            "create".into(),
+            Arc::new(|ctx| {
+                if ctx.resource_id == "create:pipe"
+                    && ctx.properties
+                        == [
+                            ("axis".to_owned(), "y".to_owned()),
+                            ("waterlogged".to_owned(), "true".to_owned()),
+                        ]
+                {
+                    Some(888)
+                } else {
+                    Some(777)
+                }
+            }),
+        );
+
+        let mut table = RemapTable::new();
+        table.record_block_registry(1_060, "create:pipe".into());
+        table.rebuild_block_states_from_registry(&reg);
+
+        let base = VANILLA_1_21_1_MAX_BLOCK_STATE_ID + 1;
+        assert_eq!(table.remap_block_state(base, &reg), 777); // (x, false)
+        assert_eq!(table.remap_block_state(base + 3, &reg), 888); // (y, true)
     }
 
     #[test]

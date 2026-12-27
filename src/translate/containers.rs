@@ -14,13 +14,13 @@
 //! - `OPEN_SCREEN` (`0x33` / `adr` -> `60`): `menu` remapped via `vanilla_registries` and
 //!   `title` rewritten via [`crate::translate::text`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::api::BridgeRegistry;
+use crate::api::{BridgeRegistry, MappedMenu, MenuMapContext, SessionInfo};
 use crate::diag;
 use crate::remap::RemapTable;
 use crate::translate::{item, item_hash, text};
-use crate::wire::{Reader, WireResult, Writer};
+use crate::wire::{write_nbt_text, Reader, WireResult, Writer};
 
 /// Sunrise `26.3` (`777`) Play packet IDs emitted by `translate_container_set_slot_767_to_777`.
 pub const S2C_777_CONTAINER_SET_SLOT: i32 = 20;
@@ -33,10 +33,13 @@ const MAX_CACHED_SLOT_INDEX: usize = 1024;
 /// Maximum `changed_slots` entries allowed in `CONTAINER_CLICK` (MC 1.21.1 `agx` and Sunrise `ChangedSlots`).
 const MAX_CHANGED_SLOTS: usize = 128;
 
+/// Maximum rejected container IDs tracked simultaneously.
+const MAX_REJECTED_CONTAINERS: usize = 64;
+
 /// Outcome of translating `OPEN_SCREEN` (`767` `0x33` -> `777` `60`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenScreenOutcome {
-    Forward(Vec<u8>),
+    Forward { container_id: i32, payload: Vec<u8> },
     Unsupported { container_id: i32 },
 }
 
@@ -102,6 +105,8 @@ impl CachedSlot {
 pub struct ContainerShadowCache {
     containers: HashMap<i32, Vec<CachedSlot>>,
     carried_item: CachedSlot,
+    open_container_id: Option<i32>,
+    rejected_containers: HashSet<i32>,
 }
 
 impl ContainerShadowCache {
@@ -113,6 +118,36 @@ impl ContainerShadowCache {
     pub fn clear(&mut self) {
         self.containers.clear();
         self.carried_item = CachedSlot::empty();
+        self.open_container_id = None;
+        self.rejected_containers.clear();
+    }
+
+    /// Record that `container_id` is now open, evicting any previously open non-zero container.
+    pub fn open_container(&mut self, container_id: i32) {
+        self.rejected_containers.remove(&container_id);
+        if let Some(prev) = self.open_container_id {
+            if prev != container_id && prev != 0 {
+                self.close_container(prev);
+            }
+        }
+        self.open_container_id = (container_id > 0).then_some(container_id);
+    }
+
+    /// Evict both the previously open container and `container_id`, and ignore subsequent
+    /// in-flight slot/content updates for `container_id` until it is closed or reopened.
+    pub fn reject_container(&mut self, container_id: i32) {
+        if let Some(prev) = self.open_container_id {
+            if prev != container_id && prev != 0 {
+                self.close_container(prev);
+            }
+        }
+        self.close_container(container_id);
+        if container_id > 0 {
+            if self.rejected_containers.len() >= MAX_REJECTED_CONTAINERS {
+                self.rejected_containers.clear();
+            }
+            self.rejected_containers.insert(container_id);
+        }
     }
 
     /// Drop cached state for a closed non-player container and clear the carried cursor item.
@@ -120,6 +155,10 @@ impl ContainerShadowCache {
         if container_id != 0 {
             self.containers.remove(&container_id);
         }
+        if self.open_container_id == Some(container_id) {
+            self.open_container_id = None;
+        }
+        self.rejected_containers.remove(&container_id);
         self.carried_item = CachedSlot::empty();
     }
 
@@ -130,12 +169,20 @@ impl ContainerShadowCache {
         slots: Vec<CachedSlot>,
         carried: CachedSlot,
     ) {
+        if container_id > 0 && self.rejected_containers.contains(&container_id) {
+            return;
+        }
         self.containers.insert(container_id, slots);
         self.carried_item = carried;
     }
 
     /// Update a single cached slot (`-1` = carried cursor, `-2` = player inventory mapped into container `0`).
     pub fn set_slot(&mut self, container_id: i32, slot: i16, entry: CachedSlot) {
+        if container_id < -2
+            || (container_id > 0 && self.rejected_containers.contains(&container_id))
+        {
+            return;
+        }
         if container_id == -1 {
             self.carried_item = entry;
             return;
@@ -369,6 +416,7 @@ pub fn translate_container_set_content_767_to_777(
 }
 
 /// Translate `ContainerSetSlot` (`767` `0x15`) into Sunrise `777`:
+/// - `window_id < -2` -> dropped with deduplicated warning (`Ok(None)`)
 /// - `window_id == -1` -> `SET_CURSOR_ITEM` (`98`, just the `Slot`)
 /// - `window_id == -2` -> `SET_PLAYER_INVENTORY` (`110`, `VarInt(slot) + Slot`)
 /// - `window_id >= 0` -> `CONTAINER_SET_SLOT` (`20`, `VarInt(window_id) + VarInt(state_id) + i16(slot) + Slot`)
@@ -377,9 +425,17 @@ pub fn translate_container_set_slot_767_to_777(
     cache: &mut ContainerShadowCache,
     remap: &RemapTable,
     registry: &BridgeRegistry,
-) -> WireResult<(i32, Vec<u8>)> {
+) -> WireResult<Option<(i32, Vec<u8>)>> {
     let mut r = Reader::new(payload);
     let window_id = i32::from(r.i8()?); // readByte in MC 1.21.1 `acr` (-1 cursor, -2 inventory)
+    if window_id < -2 {
+        diag::warn_once(
+            "invalid_container_set_slot",
+            &format!("window_{window_id}"),
+            &format!("dropping CONTAINER_SET_SLOT with invalid window_id {window_id}"),
+        );
+        return Ok(None);
+    }
     let state_id = r.varint()?;
     let slot = r.i16()?;
 
@@ -388,19 +444,19 @@ pub fn translate_container_set_slot_767_to_777(
     cache.set_slot(window_id, slot, CachedSlot::from_translated(meta));
 
     if window_id == -1 {
-        Ok((S2C_777_SET_CURSOR_ITEM, slot_w.data))
+        Ok(Some((S2C_777_SET_CURSOR_ITEM, slot_w.data)))
     } else if window_id == -2 {
         let mut w = Writer::with_capacity(slot_w.data.len() + 5);
         w.varint(i32::from(slot));
         w.bytes(&slot_w.data);
-        Ok((S2C_777_SET_PLAYER_INVENTORY, w.data))
+        Ok(Some((S2C_777_SET_PLAYER_INVENTORY, w.data)))
     } else {
         let mut w = Writer::with_capacity(slot_w.data.len() + 12);
         w.varint(window_id);
         w.varint(state_id);
         w.i16(slot);
         w.bytes(&slot_w.data);
-        Ok((S2C_777_CONTAINER_SET_SLOT, w.data))
+        Ok(Some((S2C_777_CONTAINER_SET_SLOT, w.data)))
     }
 }
 
@@ -447,16 +503,49 @@ pub fn translate_container_click_777_to_767(
     Ok(w.data)
 }
 
-/// Translate `OpenScreen` (`767` `0x33` -> `777` `60`), remapping `menu` via [`RemapTable`]
-/// and rewriting `title`. Returns [`OpenScreenOutcome::Unsupported`] for non-vanilla/unknown menus.
-pub fn translate_open_screen_767_to_777(
-    payload: &[u8],
+/// Resolve a `767` menu ID through namespace [`crate::api::MenuMapper`], [`RemapTable`] vanilla
+/// mapping, and fallback [`crate::api::MenuMapper`] (in that order).
+pub(crate) fn resolve_menu_767_to_777(
+    menu_767: i32,
+    container_id: i32,
+    extra_data: Option<&[u8]>,
+    session: Option<&SessionInfo>,
     remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> Option<MappedMenu> {
+    let resource_id = remap
+        .menu_resource_name(menu_767)
+        .unwrap_or_else(|| format!("unknown:menu_{menu_767}"));
+    let ctx = MenuMapContext {
+        resource_id: &resource_id,
+        menu_id_767: menu_767,
+        container_id,
+        extra_data,
+        session,
+    };
+    if let Some(mapped) = registry.map_menu_namespace(&ctx).filter(|m| m.menu_id_777 >= 0) {
+        return Some(mapped);
+    }
+    if let Some(menu_777) = remap.remap_menu(menu_767).filter(|&m| m >= 0) {
+        return Some(MappedMenu::new(menu_777));
+    }
+    registry.map_menu_fallback(&ctx).filter(|m| m.menu_id_777 >= 0)
+}
+
+/// Translate `OpenScreen` (`767` `0x33` -> `777` `60`) with session context and
+/// [`crate::api::MenuMapper`] hooks.
+pub fn translate_open_screen_767_to_777_with_context(
+    payload: &[u8],
+    session: Option<&SessionInfo>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
 ) -> WireResult<OpenScreenOutcome> {
     let mut r = Reader::new(payload);
     let container_id = r.varint()?;
     let menu_767 = r.varint()?;
-    let Some(menu_777) = remap.remap_menu(menu_767).filter(|&m| m >= 0) else {
+    let Some(mapped) =
+        resolve_menu_767_to_777(menu_767, container_id, None, session, remap, registry)
+    else {
         diag::warn_once(
             "unsupported_menu",
             &format!("menu_{menu_767}"),
@@ -469,9 +558,28 @@ pub fn translate_open_screen_767_to_777(
 
     let mut w = Writer::with_capacity(payload.len() + 8);
     w.varint(container_id);
-    w.varint(menu_777);
-    text::translate_text_component_767_to_777(&mut r, &mut w)?;
-    Ok(OpenScreenOutcome::Forward(w.data))
+    w.varint(mapped.menu_id_777);
+    if let Some(title_override) = mapped.title_override {
+        let mut ignored = Writer::new();
+        text::translate_text_component_767_to_777(&mut r, &mut ignored)?;
+        write_nbt_text(&mut w, &title_override);
+    } else {
+        text::translate_text_component_767_to_777(&mut r, &mut w)?;
+    }
+    Ok(OpenScreenOutcome::Forward {
+        container_id,
+        payload: w.data,
+    })
+}
+
+/// Translate `OpenScreen` (`767` `0x33` -> `777` `60`), remapping `menu` via [`RemapTable`]
+/// and rewriting `title`. Returns [`OpenScreenOutcome::Unsupported`] for non-vanilla/unknown menus.
+#[cfg(test)]
+pub fn translate_open_screen_767_to_777(
+    payload: &[u8],
+    remap: &RemapTable,
+) -> WireResult<OpenScreenOutcome> {
+    translate_open_screen_767_to_777_with_context(payload, None, remap, &BridgeRegistry::new())
 }
 
 #[cfg(test)]
@@ -596,7 +704,8 @@ mod tests {
         cursor_pkt.bytes(&new_cursor_767);
         let (cursor_id, cursor_out) =
             translate_container_set_slot_767_to_777(&cursor_pkt.data, &mut cache, &remap, &reg)
-                .unwrap();
+                .unwrap()
+                .expect("window -1 forwards");
         assert_eq!(cursor_id, S2C_777_SET_CURSOR_ITEM);
         let mut sr = Reader::new(&cursor_out);
         assert_eq!(sr.varint().unwrap(), 3); // count
@@ -612,7 +721,8 @@ mod tests {
         inv_pkt.varint(0);
         let (inv_id, inv_out) =
             translate_container_set_slot_767_to_777(&inv_pkt.data, &mut cache, &remap, &reg)
-                .unwrap();
+                .unwrap()
+                .expect("window -2 forwards");
         assert_eq!(inv_id, S2C_777_SET_PLAYER_INVENTORY);
         let mut ir = Reader::new(&inv_out);
         assert_eq!(ir.varint().unwrap(), 9); // slot
@@ -745,7 +855,11 @@ mod tests {
         title.insert("clickEvent".to_owned(), NbtValue::Compound(click));
         write_nbt_value(&mut w, &NbtValue::Compound(title));
 
-        let OpenScreenOutcome::Forward(out) = translate_open_screen_767_to_777(&w.data, &RemapTable::new()).unwrap() else { panic!("expected forward") };
+        let OpenScreenOutcome::Forward { payload: out, .. } =
+            translate_open_screen_767_to_777(&w.data, &RemapTable::new()).unwrap()
+        else {
+            panic!("expected forward")
+        };
         let mut r = Reader::new(&out);
         assert_eq!(r.varint().unwrap(), 7);
         assert_eq!(r.varint().unwrap(), 2);
@@ -803,7 +917,9 @@ mod tests {
         let rich = build_rich_767_slot(42, 1, "HotbarBlade", 3);
         pkt.bytes(&rich);
         let (pkt_id, out) =
-            translate_container_set_slot_767_to_777(&pkt.data, &mut cache, &remap, &reg).unwrap();
+            translate_container_set_slot_767_to_777(&pkt.data, &mut cache, &remap, &reg)
+                .unwrap()
+                .expect("window -2 forwards");
         assert_eq!(pkt_id, S2C_777_SET_PLAYER_INVENTORY);
         let mut r = Reader::new(&out);
         assert_eq!(r.varint().unwrap(), 0);
@@ -818,8 +934,33 @@ mod tests {
         win.i16(1);
         win.varint(0);
         let (wid, _) =
-            translate_container_set_slot_767_to_777(&win.data, &mut cache, &remap, &reg).unwrap();
+            translate_container_set_slot_767_to_777(&win.data, &mut cache, &remap, &reg)
+                .unwrap()
+                .expect("window 2 forwards");
         assert_eq!(wid, S2C_777_CONTAINER_SET_SLOT);
+    }
+
+    #[test]
+    fn guards_invalid_negative_window_id_in_set_slot() {
+        diag::reset_key("invalid_container_set_slot", "window_-3");
+        let reg = BridgeRegistry::new();
+        let remap = RemapTable::new();
+        let mut cache = ContainerShadowCache::new();
+
+        let mut pkt = Writer::new();
+        pkt.i8(-3);
+        pkt.varint(1);
+        pkt.i16(0);
+        pkt.varint(1);
+        pkt.varint(42);
+        pkt.varint(0);
+        pkt.varint(0);
+
+        let res = translate_container_set_slot_767_to_777(&pkt.data, &mut cache, &remap, &reg)
+            .unwrap();
+        assert_eq!(res, None);
+        assert!(!cache.containers.contains_key(&-3));
+        assert!(diag::count("invalid_container_set_slot", "window_-3") >= 1);
     }
 
     #[test]
@@ -942,7 +1083,7 @@ mod tests {
         p.u8(8); // NBT TAG_String ""
         p.u16(0);
         match translate_open_screen_767_to_777(&p.data, &remap).unwrap() {
-            OpenScreenOutcome::Forward(out) => {
+            OpenScreenOutcome::Forward { payload: out, .. } => {
                 let mut r = Reader::new(&out);
                 assert_eq!(r.varint().unwrap(), 7);
                 assert_eq!(r.varint().unwrap(), 9104);
@@ -961,5 +1102,39 @@ mod tests {
             translate_open_screen_767_to_777(&unknown.data, &remap).unwrap(),
             OpenScreenOutcome::Unsupported { container_id: 8 }
         );
+    }
+
+    #[test]
+    fn menu_mapper_hook_translates_modded_menu_and_overrides_title() {
+        let mut remap = RemapTable::new();
+        remap.record_menu(31, "mymod:crusher".into());
+        let mut reg = BridgeRegistry::new();
+        reg.register_menu_mapper(
+            "mymod".into(),
+            Arc::new(|ctx| {
+                (ctx.resource_id == "mymod:crusher")
+                    .then(|| MappedMenu::new(2).with_title_override("Crusher"))
+            }),
+        );
+        let mut p = Writer::new();
+        p.varint(9);
+        p.varint(31);
+        write_nbt_text(&mut p, "Server Title");
+        let OpenScreenOutcome::Forward {
+            container_id,
+            payload: out,
+        } = translate_open_screen_767_to_777_with_context(&p.data, None, &remap, &reg).unwrap()
+        else {
+            panic!("expected menu mapper to forward")
+        };
+        assert_eq!(container_id, 9);
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 9);
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(
+            read_nbt_value(&mut r).unwrap(),
+            NbtValue::String("Crusher".to_owned())
+        );
+        assert_eq!(r.remaining(), 0);
     }
 }
