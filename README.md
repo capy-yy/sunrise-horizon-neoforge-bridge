@@ -1,24 +1,30 @@
 # sunrise-neoforge-bridge
 
-Shared **NeoForge 1.21.1 (`21.1.248`, protocol `767`) ↔ Sunrise `26.3` (protocol `777`)** protocol bridge and extension API, packaged as a standalone native Sunrise library mod (`sunrise_neoforge_bridge.smod`).
+Shared **NeoForge 1.21.1 (`21.1.248`, protocol `767`) ↔ Sunrise `26.3` (protocol `777`) / Horizon `26.4.1` (protocol `779`)** protocol bridge and extension API, built from one `main` branch as both:
 
-Downstream Sunrise native mods (`nf_serverpassword`, `nf_create`, `sunrise-force-join-neoforge`, etc.) declare `sunrise_neoforge_bridge` under `[dependencies]` in `sunrise-mod.toml` and plug into `sunrise_neoforge_bridge::api`—they never touch mixins, TCP sockets, or raw `767 ↔ 777` packet framing.
+- `sunrise_neoforge_bridge.smod` (repo root, Sunrise `26.3` / protocol `777`)
+- `horizon_neoforge_bridge.hmod` (staged via `scripts/stage_horizon.py`, Horizon `26.4.1` / protocol `779`)
 
-> **Separation of concerns**: Core `sunrise-neoforge-bridge` intentionally contains **no** force-join channel probing and **no** purple-black checkerboard placeholder fallbacks. Instead, it exposes clean fallback provider hooks (`register_channel_probe_provider`, `register_fallback_block_mapper`, `register_fallback_item_mapper`, `register_fallback_entity_mapper`) so `sunrise-force-join-neoforge` can live as an optional plugin `.smod`.
+Downstream native mods declare `sunrise_neoforge_bridge` (Sunrise) or `horizon_neoforge_bridge` (Horizon) under `[dependencies]` in their mod manifest and plug into `::api`—they never touch mixins, TCP sockets, or raw packet framing.
+
+> **Separation of concerns**: Core bridge code intentionally contains **no** force-join channel probing and **no** purple-black checkerboard placeholder fallbacks. Instead, it exposes clean fallback provider hooks (`register_channel_probe_provider`, `register_fallback_block_mapper`, `register_fallback_item_mapper`, `register_fallback_entity_mapper`) so a force-join plugin can live as an optional addon.
 
 ---
 
-## Pinned Sunrise Target
+## Pinned Targets
 
-| Field | Value |
-| --- | --- |
-| Sunrise build | `dev-2026-12-02-814d486` (`814d486a73389a36d02a4e5b1e04e43edd13a439`) |
-| Game / Protocol | Sunrise `26.3` (`777`) ↔ NeoForge `1.21.1` / `21.1.248` (`767`) |
-| Native API | `0.2` |
-| Rust toolchain | `1.99.1` |
-| Mixin target | `sunrise_client_lib::multiplayer::Screen::click` (`HEAD`, `cancellable = true`) |
+| Field | Sunrise (`.smod`) | Horizon (`.hmod`) |
+| --- | --- | --- |
+| Mod ID | `sunrise_neoforge_bridge` | `horizon_neoforge_bridge` |
+| Commit pin | `814d486a73389a36d02a4e5b1e04e43edd13a439` | `050b30414bdb49c022cc73e0bcdee6af25f6ea6a` |
+| Game / Protocol | Sunrise `26.3` (`777`) ↔ NeoForge `1.21.1` (`767`) | Horizon `26.4.1` (`779`) ↔ NeoForge `1.21.1` (`767`) |
+| Mixins pin | `e59da9094f0c2fdda6c627fe9eff22dec6a906f0` | `4b21053b491513f3991272cca1898e39889de06c` |
+| Native API | `0.2` | `0.2` (`capabilities = ["registries"]`) |
+| Rust toolchain | `1.99.1` | `1.99.1` |
+| Mixin targets | `sunrise_client_lib::multiplayer::Screen::{click,list}` | `horizon_client_lib::multiplayer::Screen::{click,list}` |
+| Registries env var | `SUNRISE_REGISTRIES_JSON` | `HORIZON_REGISTRIES_JSON` |
 
-*Note on mixin target*: In Sunrise `814d486`, `ClientGame::join_server` (`sunrise_client_gameplay::game::client_side::developer_launch_client`) and `connect_remote_session` have no replacement slot (`E_MIXIN_NOT_REPLACEABLE` in the SDK). `sunrise_client_lib::multiplayer::Screen::click` is the verified replaceable slot in `814d486` and intercepts Join Server, Direct Connection, and server-row click/double-click actions while leaving all non-matching addresses untouched.
+*Note on mixin target*: `multiplayer::Screen::click` is the verified replaceable slot and intercepts Join Server, Direct Connection, and server-row click/double-click actions while leaving all non-matching addresses untouched. `Screen::list` mirrors server-list pings through the local proxy.
 
 ---
 
@@ -164,28 +170,41 @@ Every public signature uses only `std` types and `#[non_exhaustive]` bridge stru
 
 Namespace mappers always take precedence over fallback mappers; fallback mappers are consulted only when no namespace-specific mapper claims the ID.
 
-> **Placeholder mounts (`SET_PASSENGERS`)**: Sunrise's `Entity.couldAcceptPassenger` rejects `minecraft:armor_stand` (`api::entity_placeholders::ARMOR_STAND = 5`). Downstream mods remapping rideable modded entities (seats, vehicles, contraptions) should map them to `api::entity_placeholders::MINECART` (`86`) or `api::entity_placeholders::OAK_BOAT` (`90`) instead so mounting and dismounting succeed cleanly.
+> **Placeholder mounts (`SET_PASSENGERS`)**: Sunrise/Horizon's `Entity.couldAcceptPassenger` rejects `minecraft:armor_stand` (`api::entity_placeholders::ARMOR_STAND = 5`). Downstream mods remapping rideable modded entities (seats, vehicles, contraptions) should map them to `api::entity_placeholders::MINECART` (`86` on Sunrise `777`, `88` on Horizon `779`) or `api::entity_placeholders::OAK_BOAT` (`90` on Sunrise `777`, `92` on Horizon `779`) instead so mounting and dismounting succeed cleanly.
 
 ### Session Lifecycle, Runtime Registries & Server Matchers
 - `SessionInfo` (`#[non_exhaustive]`): `server_address: String`, `player_name: String`, `player_uuid: [u8; 16]`, `connection_id: u64`
 - `register_session_hooks(on_connect, on_disconnect)`, `register_session_respawn_hook`, `register_session_reconfigure_hook`, `register_session_lifecycle_hooks` (invoked outside registry and translator locks)
-- `load_sunrise_registries_json(path)` / `load_sunrise_registries_json_str(json)` (or set `SUNRISE_REGISTRIES_JSON`) to guard against ID drift and apply runtime overrides. Must be called at startup or while no bridged sessions are active (returns `Err` during an active session).
+- `load_sunrise_registries_json(path)` / `load_sunrise_registries_json_str(json)` and `load_horizon_registries_json(path)` / `load_horizon_registries_json_str(json)` (or set `SUNRISE_REGISTRIES_JSON` / `HORIZON_REGISTRIES_JSON`) to guard against ID drift and apply runtime overrides. Must be called at startup or while no bridged sessions are active (returns `Err` during an active session).
 - `register_server_matcher(matcher)`: optional predicate `Fn(&str) -> Option<String>` to intercept custom server addresses without requiring the `nf://` prefix.
 
 ---
 
 ## Building & Testing
 
+CI builds and uploads both `sunrise_neoforge_bridge-smod` and `horizon_neoforge_bridge-hmod` from `.github/workflows/build-smod.yml`.
+
 ```bash
-# Run unit and loopback TCP proxy tests
+# Run unit and loopback TCP proxy tests (Sunrise target)
 cargo +1.99.1 test
 
-# Check and build the bridge .smod
+# Check and build the Sunrise bridge .smod
 cargo sunrise-mod check
 cargo sunrise-mod build
 # -> target/sunrise-mod/sunrise_neoforge_bridge.smod
 
-# Verify the example addon against the local bridge
+# Stage, check, test, and pack/validate the Horizon bridge .hmod
+python3 scripts/stage_horizon.py --out target/horizon-stage
+cd target/horizon-stage
+cargo horizon-mod check
+cargo +1.99.1 test
+cargo horizon-mod build # packs .hmod, then exits 1 because 050b304 compiles [[native.mixin]] mods via the launcher
+cargo horizon-mod check target/horizon-mod/horizon_neoforge_bridge.hmod
+# -> target/horizon-stage/target/horizon-mod/horizon_neoforge_bridge.hmod
+# Compile the native mixin library via the Horizon launcher:
+# horizon-launcher native-build target/horizon-stage --trust-native-code
+
+# Verify the example addon against the local Sunrise bridge
 cd examples/hello_bridge
 cargo sunrise-mod check --with ../..
 cargo sunrise-mod build --with ../..

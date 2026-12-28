@@ -34,11 +34,37 @@ use std::collections::HashSet;
 use crate::api::{BridgeRegistry, EquippableSlot};
 use crate::diag;
 use crate::remap::{ItemRemapOutcome, RemapTable};
-use crate::translate::{item_hash, text};
+use crate::target::TargetKind;
+use crate::translate::{item_hash, text, v779_ids};
 use crate::vanilla_registries::{
-    vanilla_block_entity_type_name_to_777, vanilla_entity_name_to_777, vanilla_sound_name_to_777,
+    vanilla_block_entity_type_name_to_777, vanilla_entity_name_to_777,
 };
 use crate::wire::{read_nbt_raw, read_nbt_value, write_nbt_value, NbtValue, Reader, WireError, WireResult, Writer};
+
+/// Map a canonical Sunrise `777` `minecraft:data_component_type` ID to the target wire ID.
+#[inline]
+pub(crate) fn wire_component_id_up(id_777: i32, target: TargetKind) -> i32 {
+    if target.is_horizon_779() {
+        v779_ids::data_component_up(id_777)
+    } else {
+        id_777
+    }
+}
+
+/// Map a target wire `minecraft:data_component_type` ID back to canonical Sunrise `777`.
+/// Returns `None` for Horizon `779`-only component ID `45`.
+#[inline]
+pub(crate) fn wire_component_id_down(wire_id: i32, target: TargetKind) -> Option<i32> {
+    if target.is_horizon_779() {
+        if wire_id == 45 {
+            None
+        } else {
+            Some(v779_ids::data_component_down(wire_id))
+        }
+    } else {
+        Some(wire_id)
+    }
+}
 
 /// Maximum nesting depth for recursive item containers (`use_remainder`,
 /// `charged_projectiles`, `bundle_contents`, `container`, hidden mob effects).
@@ -262,13 +288,13 @@ pub fn translate_slot_767_to_777_with_meta(
         vec![0]
     };
 
-    apply_mapped_item_metadata(&outcome, &mut added);
-    // Compute fingerprint AFTER synthesizing metadata so it matches what Sunrise hashes back.
+    apply_mapped_item_metadata(&outcome, &mut added, remap);
+    // Compute fingerprint AFTER synthesizing metadata so it matches what Sunrise/Horizon hashes back.
     let fingerprint = item_hash::fingerprint_777_patch(&added, &removed, remap);
 
     w.varint(count);
     w.varint(outcome.item_id_777);
-    write_patch(w, &added, &removed);
+    write_patch_for_target(w, &added, &removed, remap.target);
 
     Ok(TranslatedSlot {
         raw_767,
@@ -278,7 +304,7 @@ pub fn translate_slot_767_to_777_with_meta(
     })
 }
 
-/// Translate a non-empty `767` `ItemStack` (`count, item, patch`) into a `777`
+/// Translate a non-empty `767` `ItemStack` (`count, item, patch`) into a `777`/`779`
 /// `ItemStackTemplate` (`item, count, patch`).
 #[allow(dead_code)]
 pub fn translate_slot_to_template_767_to_777(
@@ -317,15 +343,15 @@ fn translate_slot_to_template_inner(
     let item_id = r.varint()?;
     let outcome = remap.remap_item_detailed(item_id, registry);
     let (mut added, removed, synced) = translate_patch_767_to_777(r, remap, registry, depth)?;
-    apply_mapped_item_metadata(&outcome, &mut added);
+    apply_mapped_item_metadata(&outcome, &mut added, remap);
 
     w.varint(outcome.item_id_777);
     w.varint(count);
-    write_patch(w, &added, &removed);
+    write_patch_for_target(w, &added, &removed, remap.target);
     Ok(synced)
 }
 
-/// Decode a `777` `HashedStack` (`Option<HashedSlot>`), deduplicating keys per `HashedPatchMap`.
+/// Decode a `777`/`779` `HashedStack` (`Option<HashedSlot>`), deduplicating keys per `HashedPatchMap`.
 #[allow(dead_code)]
 pub fn read_hashed_slot_777(r: &mut Reader<'_>) -> WireResult<Option<HashedSlot777>> {
     if !r.bool()? {
@@ -360,11 +386,10 @@ pub fn read_hashed_slot_777(r: &mut Reader<'_>) -> WireResult<Option<HashedSlot7
     }))
 }
 
-/// Translate a Sunrise `777` `DelimitedSlot` (`ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC`,
+/// Translate a Sunrise `777` or Horizon `779` `DelimitedSlot` (`ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC`,
 /// used by `SET_CREATIVE_MODE_SLOT`) back to a MC `1.21.1` (`767`) optional slot.
 ///
-/// Unknown 777 components are safely skipped via their length prefix; unmappable `26.3`-only
-/// items emit an empty slot (`0`).
+/// Unknown components are safely skipped via their length prefix; unmappable items emit an empty slot (`0`).
 #[allow(dead_code)]
 pub fn translate_delimited_slot_777_to_767(
     r: &mut Reader<'_>,
@@ -386,11 +411,14 @@ pub fn translate_delimited_slot_777_to_767(
     let mut hide_tooltip = false;
 
     for _ in 0..positive {
-        let kind_777 = r.varint()?;
+        let kind_wire = r.varint()?;
         let len = r.count(r.remaining())?;
         let data = r.bytes(len)?;
+        let Some(kind_777) = wire_component_id_down(kind_wire, remap.target) else {
+            continue;
+        };
         if kind_777 == id_777::TOOLTIP_DISPLAY {
-            if let Ok((hide, hidden)) = parse_tooltip_display_777(data) {
+            if let Ok((hide, hidden)) = parse_tooltip_display_777(data, remap.target) {
                 hide_tooltip = hide;
                 hidden_777.extend(hidden);
             }
@@ -424,18 +452,21 @@ pub fn translate_delimited_slot_777_to_767(
 
     w.varint(count);
     w.varint(item_767);
-    write_patch(w, &out_added, &[]);
+    write_patch_raw(w, &out_added, &[]);
     Ok(())
 }
 
 #[allow(dead_code)]
-fn parse_tooltip_display_777(data: &[u8]) -> WireResult<(bool, Vec<i32>)> {
+fn parse_tooltip_display_777(data: &[u8], target: TargetKind) -> WireResult<(bool, Vec<i32>)> {
     let mut r = Reader::new(data);
     let hide = r.bool()?;
     let n = r.count(r.remaining())?;
     let mut hidden = Vec::with_capacity(n.min(64));
     for _ in 0..n {
-        hidden.push(r.varint()?);
+        let wire_id = r.varint()?;
+        if let Some(id_777) = wire_component_id_down(wire_id, target) {
+            hidden.push(id_777);
+        }
     }
     Ok((hide, hidden))
 }
@@ -497,7 +528,7 @@ fn translate_component_777_to_767(
     }
 }
 
-fn write_patch(w: &mut Writer, added: &[(i32, Vec<u8>)], removed: &[i32]) {
+fn write_patch_raw(w: &mut Writer, added: &[(i32, Vec<u8>)], removed: &[i32]) {
     w.varint(added.len() as i32);
     w.varint(removed.len() as i32);
     for (id, data) in added {
@@ -506,6 +537,23 @@ fn write_patch(w: &mut Writer, added: &[(i32, Vec<u8>)], removed: &[i32]) {
     }
     for id in removed {
         w.varint(*id);
+    }
+}
+
+fn write_patch_for_target(
+    w: &mut Writer,
+    added: &[(i32, Vec<u8>)],
+    removed: &[i32],
+    target: TargetKind,
+) {
+    w.varint(added.len() as i32);
+    w.varint(removed.len() as i32);
+    for (id, data) in added {
+        w.varint(wire_component_id_up(*id, target));
+        w.bytes(data);
+    }
+    for id in removed {
+        w.varint(wire_component_id_up(*id, target));
     }
 }
 
@@ -523,8 +571,25 @@ fn push_hidden_unique(hidden: &mut Vec<i32>, id_777: i32) {
     }
 }
 
+fn target_sound_holder(remap: &RemapTable, sound_name: &str, fallback_777: i32) -> i32 {
+    remap.target_sound_name(sound_name).unwrap_or_else(|| {
+        if remap.target.is_horizon_779() {
+            v779_ids::sound_event_up(fallback_777)
+        } else {
+            fallback_777
+        }
+    }) + 1
+}
+
+fn eat_sound_holder_for_target(remap: &RemapTable) -> i32 {
+    target_sound_holder(remap, "minecraft:entity.generic.eat", 702)
+}
+
+#[cfg(test)]
 fn eat_sound_holder_777() -> i32 {
-    vanilla_sound_name_to_777("minecraft:entity.generic.eat").unwrap_or(702) + 1
+    crate::vanilla_registries::vanilla_sound_name_to_777("minecraft:entity.generic.eat")
+        .unwrap_or(702)
+        + 1
 }
 
 fn equippable_slot_wire_id(slot: EquippableSlot) -> i32 {
@@ -579,7 +644,11 @@ fn decode_lore_list(bytes: &[u8]) -> Option<Vec<NbtValue>> {
     (r.remaining() == 0).then_some(out)
 }
 
-fn apply_mapped_item_metadata(outcome: &ItemRemapOutcome, added: &mut Vec<(i32, Vec<u8>)>) {
+fn apply_mapped_item_metadata(
+    outcome: &ItemRemapOutcome,
+    added: &mut Vec<(i32, Vec<u8>)>,
+    remap: &RemapTable,
+) {
     let Some(mapped) = outcome.mapped_item.as_ref() else {
         return;
     };
@@ -627,9 +696,8 @@ fn apply_mapped_item_metadata(outcome: &ItemRemapOutcome, added: &mut Vec<(i32, 
     if let Some(slot) = mapped.equippable_slot {
         if !added.iter().any(|(k, _)| *k == id_777::EQUIPPABLE) {
             let equip_sound =
-                vanilla_sound_name_to_777("minecraft:item.armor.equip_generic").unwrap_or(70) + 1;
-            let shearing_sound =
-                vanilla_sound_name_to_777("minecraft:item.shears.snip").unwrap_or(1447) + 1;
+                target_sound_holder(remap, "minecraft:item.armor.equip_generic", 70);
+            let shearing_sound = target_sound_holder(remap, "minecraft:item.shears.snip", 1447);
             let mut ew = Writer::with_capacity(20);
             ew.varint(equippable_slot_wire_id(slot));
             ew.varint(equip_sound);
@@ -678,7 +746,12 @@ pub fn translate_exact_components_767_to_777(
             break;
         }
     }
-    finalize_tooltip_display(&mut added_out, hide_tooltip, &hidden_components);
+    finalize_tooltip_display(
+        &mut added_out,
+        hide_tooltip,
+        &hidden_components,
+        remap.target,
+    );
     Ok((added_out, synced))
 }
 
@@ -686,13 +759,14 @@ fn finalize_tooltip_display(
     added_out: &mut Vec<(i32, Vec<u8>)>,
     hide_tooltip: bool,
     hidden_components: &[i32],
+    target: TargetKind,
 ) {
     if hide_tooltip || !hidden_components.is_empty() {
         let mut tw = Writer::with_capacity(8 + hidden_components.len() * 2);
         tw.bool(hide_tooltip);
         tw.varint(hidden_components.len() as i32);
         for id in hidden_components {
-            tw.varint(*id);
+            tw.varint(wire_component_id_up(*id, target));
         }
         upsert_component(added_out, id_777::TOOLTIP_DISPLAY, tw.data);
     }
@@ -730,7 +804,12 @@ fn translate_patch_767_to_777(
         }
     }
 
-    finalize_tooltip_display(&mut added_out, hide_tooltip, &hidden_components);
+    finalize_tooltip_display(
+        &mut added_out,
+        hide_tooltip,
+        &hidden_components,
+        remap.target,
+    );
 
     let mut removed_out: Vec<i32> = Vec::new();
     if synced {
@@ -968,7 +1047,7 @@ fn translate_added_component_767_to_777(
                     let mut cw = Writer::with_capacity(16);
                     cw.f32(eat_seconds);
                     cw.varint(1); // animation = eat
-                    cw.varint(eat_sound_holder_777());
+                    cw.varint(eat_sound_holder_for_target(remap));
                     cw.bool(true); // has_consume_particles
                     cw.varint(0); // on_consume_effects
                     upsert_component(added_out, id_777::CONSUMABLE, cw.data);
@@ -990,7 +1069,7 @@ fn translate_added_component_767_to_777(
             let mut cw = Writer::new();
             cw.f32(eat_seconds);
             cw.varint(1); // ItemUseAnimation::Eat
-            cw.varint(eat_sound_holder_777());
+            cw.varint(eat_sound_holder_for_target(remap));
             cw.bool(true); // has_consume_particles
             cw.varint(consume_effects.len() as i32);
             for (eff_bytes, probability) in consume_effects {
@@ -1407,11 +1486,11 @@ fn translate_added_component_767_to_777(
                 let outcome = remap.remap_item_detailed(item_id, registry);
                 let (mut added, removed, inner_ok) =
                     translate_patch_767_to_777(r, remap, registry, depth + 1)?;
-                apply_mapped_item_metadata(&outcome, &mut added);
+                apply_mapped_item_metadata(&outcome, &mut added, remap);
                 let mut sw = Writer::new();
                 sw.varint(outcome.item_id_777);
                 sw.varint(count);
-                write_patch(&mut sw, &added, &removed);
+                write_patch_for_target(&mut sw, &added, &removed, remap.target);
                 slots.push(Some(sw.data));
                 if !inner_ok {
                     ok = false;
@@ -1634,7 +1713,7 @@ fn translate_sound_holder_767_to_777(
                 w.string(&name);
                 w.bool(false);
             } else {
-                w.varint(eat_sound_holder_777());
+                w.varint(eat_sound_holder_for_target(remap));
             }
         }
         _ => return Err(WireError::LimitExceeded("negative sound holder id")),
@@ -2887,5 +2966,114 @@ mod tests {
         assert!(diag::count("dropped_stew_effect", "mymod:glow") >= 1);
         assert!(diag::count("dropped_mob_effect", "mymod:chill") >= 1);
         assert!(diag::count("dropped_typed_entity_data", "entity:mymod:firefly") >= 1);
+    }
+
+    #[test]
+    fn horizon_779_shifts_components_above_44_and_matches_fingerprints() {
+        let remap = RemapTable::new_for_target(TargetKind::Horizon779);
+        let reg = BridgeRegistry::new();
+
+        // 767 STORED_ENCHANTMENTS(23)->777(45)->779(46), DYED_COLOR(24)->777(47)->779(48),
+        // with show_in_tooltip=false -> TOOLTIP_DISPLAY(18) listing 779 wire IDs 46 & 48.
+        let mut dye = Writer::new();
+        dye.i32(0x00FF00);
+        dye.bool(false);
+        let mut dmg = Writer::new();
+        dmg.varint(5);
+        let slot = make_slot_bytes(1, &[(3, &dmg.data), (24, &dye.data)], &[23]);
+
+        let mut r = Reader::new(&slot);
+        let mut w = Writer::new();
+        let translated = translate_slot_767_to_777_with_meta(&mut r, &mut w, &remap, &reg).unwrap();
+        assert!(translated.synced);
+
+        let mut or = Reader::new(&w.data);
+        assert_eq!(or.varint().unwrap(), 1); // count
+        let _item_779 = or.varint().unwrap();
+        let added_count = or.varint().unwrap();
+        let removed_count = or.varint().unwrap();
+        assert_eq!(added_count, 3);
+        assert_eq!(removed_count, 1);
+        let mut added = Vec::new();
+        for _ in 0..added_count {
+            let id = or.varint().unwrap();
+            let payload = match id {
+                id_777::DAMAGE => {
+                    let start = or.rest();
+                    let _ = or.varint().unwrap();
+                    start[..start.len() - or.rest().len()].to_vec()
+                }
+                48 => {
+                    let start = or.rest();
+                    let _ = or.i32().unwrap();
+                    start[..start.len() - or.rest().len()].to_vec()
+                }
+                id_777::TOOLTIP_DISPLAY => {
+                    let start = or.rest();
+                    let _ = or.bool().unwrap();
+                    let n = or.varint().unwrap();
+                    for _ in 0..n {
+                        let _ = or.varint().unwrap();
+                    }
+                    start[..start.len() - or.rest().len()].to_vec()
+                }
+                other => panic!("unexpected component wire id {other}"),
+            };
+            added.push((id, payload));
+        }
+        let mut removed = Vec::new();
+        for _ in 0..removed_count {
+            removed.push(or.varint().unwrap());
+        }
+        assert!(or.rest().is_empty());
+        assert_eq!(removed, vec![46]); // 45 -> 46
+        assert!(added.iter().any(|(id, _)| *id == id_777::DAMAGE));
+        assert!(added.iter().any(|(id, _)| *id == 48)); // DYED_COLOR 47 -> 48
+        let td = added
+            .iter()
+            .find(|(id, _)| *id == id_777::TOOLTIP_DISPLAY)
+            .expect("tooltip_display");
+        let mut tdr = Reader::new(&td.1);
+        assert!(!tdr.bool().unwrap());
+        assert_eq!(tdr.varint().unwrap(), 1);
+        assert_eq!(tdr.varint().unwrap(), 48); // hidden DYED_COLOR in 779 space
+
+        // Fingerprint stores 779 wire IDs so HashedSlot777 matches directly.
+        assert!(translated.fingerprint.removed.contains(&46));
+        assert!(translated.fingerprint.added.iter().any(|(id, _)| *id == 48));
+        let hashed = HashedSlot777 {
+            item_id_777: _item_779,
+            count: 1,
+            added_hashes: translated
+                .fingerprint
+                .added
+                .iter()
+                .map(|(id, h)| (*id, h.unwrap_or(0)))
+                .collect(),
+            removed: translated.fingerprint.removed.clone(),
+        };
+        assert!(translated.fingerprint.matches_hashed(&hashed));
+
+        // C2S delimited slot maps 779 wire ID 48 -> 777(47) -> 767(24), and drops 779-only ID 45.
+        let mut dw = Writer::new();
+        dw.varint(1); // count
+        dw.varint(1); // stone (1 in 777 and 779)
+        dw.varint(2); // positive
+        dw.varint(0); // negative
+        dw.varint(45); // 779-only component -> skipped
+        dw.varint(0);
+        dw.varint(48); // DYED_COLOR in 779 -> 767(24)
+        dw.varint(4);
+        dw.i32(0x112233);
+        let mut dr = Reader::new(&dw.data);
+        let mut out_767 = Writer::new();
+        translate_delimited_slot_777_to_767(&mut dr, &mut out_767, &remap, &reg).unwrap();
+        let mut out_r = Reader::new(&out_767.data);
+        assert_eq!(out_r.varint().unwrap(), 1);
+        assert_eq!(out_r.varint().unwrap(), 1);
+        let (out_added, out_removed) = read_patch_777(&mut out_r);
+        assert!(out_removed.is_empty());
+        assert_eq!(out_added.len(), 1);
+        assert_eq!(out_added[0].0, 24);
     }
 }

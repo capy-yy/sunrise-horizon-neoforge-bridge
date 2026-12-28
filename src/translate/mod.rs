@@ -18,14 +18,21 @@ pub mod players;
 pub mod registry_data;
 pub mod tags;
 pub mod text;
+pub(crate) mod v779_ids;
 
 use crate::api::{BridgeRegistry, ChannelSpec, SessionInfo};
 use crate::neoforge::NeoForgeNegotiator;
 use crate::remap::RemapTable;
+use crate::target::TargetKind;
 use crate::wire::WireResult;
 
 /// Minecraft protocol version spoken by Sunrise 26.3 clients.
+#[allow(dead_code)]
 pub const PROTOCOL_SUNRISE_777: i32 = 777;
+
+/// Minecraft protocol version spoken by Horizon 26.4.1 clients.
+#[allow(dead_code)]
+pub const PROTOCOL_HORIZON_779: i32 = 779;
 
 /// Minecraft protocol version spoken by NeoForge 21.1.248 (1.21.1) servers.
 pub const PROTOCOL_NEOFORGE_767: i32 = 767;
@@ -109,6 +116,19 @@ pub enum LifecycleEvent {
     StartConfiguration,
 }
 
+/// Per-direction compression update emitted by Login packet translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressionUpdate {
+    /// Apply immediately to both client and server streams (Sunrise 777).
+    Both(Option<i32>),
+    /// Apply only to the NeoForge 767 server link (`SetupCompression` on Horizon 779).
+    ServerOnly(Option<i32>),
+    /// Apply to outbound frames sent to the Horizon 779 client (after `LoginFinished`).
+    ClientOutbound(Option<i32>),
+    /// Apply to inbound frames read from the Horizon 779 client (after `LoginAcknowledged`).
+    ClientInbound(Option<i32>),
+}
+
 /// Actions emitted by the translator for a single inbound packet.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TranslationActions {
@@ -116,8 +136,8 @@ pub struct TranslationActions {
     pub forward: Vec<(i32, Vec<u8>)>,
     /// Packets `(packet_id, payload)` to reply directly back to the sender (e.g. NeoForge ACKs or `PayloadReply`).
     pub reply_to_sender: Vec<(i32, Vec<u8>)>,
-    /// Optional new compression threshold to activate on BOTH client and server sides after forwarding.
-    pub set_compression: Option<Option<i32>>,
+    /// Optional compression threshold update to activate after forwarding.
+    pub set_compression: Option<CompressionUpdate>,
     /// Optional state transition to apply after forwarding.
     pub next_state: Option<ProtocolState>,
     /// If set, abort the connection after sending any queued disconnect packet.
@@ -150,6 +170,7 @@ impl TranslationActions {
 /// Per-connection translation context shared between the client->server and server->client directions.
 #[derive(Debug)]
 pub struct ConnectionTranslator {
+    pub target: TargetKind,
     pub c2s_state: ProtocolState,
     pub s2c_state: ProtocolState,
     pub upstream: UpstreamTarget,
@@ -159,15 +180,18 @@ pub struct ConnectionTranslator {
     /// Snapshot of the Play-era `RemapTable` retained while S2C has already entered
     /// Configuration on `START_CONFIGURATION` and C2S is still draining in-flight Play packets.
     pub c2s_play_remap: Option<RemapTable>,
-    /// Local state for mirroring Sunrise's `sunrise:payloads` Configuration negotiation.
+    /// Compression threshold requested by `SetupCompression`, held until `LoginFinished` (outbound)
+    /// and `LoginAcknowledged` (inbound) on Horizon 779.
+    pub pending_client_compression: Option<i32>,
+    /// Local state for mirroring Sunrise/Horizon `*:payloads` Configuration negotiation.
     pub sunrise_payloads: configuration::SunrisePayloadState,
     /// Dimension type registry entries `(id, info)` indexed by 767 dimension type ordinal.
     pub dimension_types: Vec<(String, DimensionInfo)>,
-    /// Current dimension identifier (used by 777's `SetDefaultSpawnPosition` GlobalPos).
+    /// Current dimension identifier (used by 777/779's `SetDefaultSpawnPosition` GlobalPos).
     pub current_dimension: String,
     /// Number of vertical chunk sections in the current dimension (default 24 for Overworld -64..320).
     pub section_count: usize,
-    /// Block state global palette bit width (16 for Sunrise 26.3's 35,723+ states).
+    /// Block state global palette bit width (16 for Sunrise 26.3's 35,723+ and Horizon 26.4.1's 37,840 states).
     pub block_global_bits: u8,
     /// Biome global palette bit width (6 for ~65 biomes).
     pub biome_global_bits: u8,
@@ -187,7 +211,7 @@ pub struct ConnectionTranslator {
     pub entities: std::collections::HashMap<i32, i32>,
     /// Tracked entity IDs spawned via placeholder/modded entity remapping (metadata sanitized).
     pub placeholder_entities: std::collections::HashSet<i32>,
-    /// Negotiated `sunrise:menu_extra` revision (`0` if unnegotiated or unsupported).
+    /// Negotiated `*:menu_extra` revision (`0` if unnegotiated or unsupported).
     pub menu_extra_revision: u8,
     /// Recently observed block positions -> `767` block state IDs for `PICK_ITEM_FROM_BLOCK`.
     pub recent_blocks: std::collections::HashMap<i64, u32>,
@@ -205,15 +229,33 @@ impl ConnectionTranslator {
         upstream: UpstreamTarget,
         extra_channels: Vec<ChannelSpec>,
     ) -> Self {
+        Self::with_extra_channels_for_target(upstream, extra_channels, TargetKind::Sunrise777)
+    }
+
+    #[allow(dead_code)]
+    pub fn for_current_target(
+        upstream: UpstreamTarget,
+        extra_channels: Vec<ChannelSpec>,
+    ) -> Self {
+        Self::with_extra_channels_for_target(upstream, extra_channels, crate::target::TARGET)
+    }
+
+    pub fn with_extra_channels_for_target(
+        upstream: UpstreamTarget,
+        extra_channels: Vec<ChannelSpec>,
+        target: TargetKind,
+    ) -> Self {
         let server_addr = upstream.socket_addr();
         Self {
+            target,
             c2s_state: ProtocolState::Handshake,
             s2c_state: ProtocolState::Handshake,
             upstream,
             session: SessionInfo::new(server_addr, String::new(), [0u8; 16]),
             negotiator: NeoForgeNegotiator::with_extra_channels(extra_channels),
-            remap: RemapTable::new(),
+            remap: RemapTable::new_for_target(target),
             c2s_play_remap: None,
+            pending_client_compression: None,
             sunrise_payloads: configuration::SunrisePayloadState::Idle,
             dimension_types: Vec::new(),
             current_dimension: "minecraft:overworld".to_owned(),
@@ -261,7 +303,7 @@ impl ConnectionTranslator {
         self.last_shift = false;
     }
 
-    /// Translate one packet arriving from the Sunrise 777 client bound for the NeoForge 767 server.
+    /// Translate one packet arriving from the Sunrise 777 or Horizon 779 client bound for the NeoForge 767 server.
     pub fn translate_c2s(
         &mut self,
         packet_id: i32,
@@ -273,12 +315,19 @@ impl ConnectionTranslator {
                 handshake::translate_c2s(packet_id, payload, &self.upstream)?
             }
             ProtocolState::Status => TranslationActions::forward_one(packet_id, payload.to_vec()),
-            ProtocolState::Login => login::translate_c2s(packet_id, payload, &mut self.session)?,
-            ProtocolState::Configuration => configuration::translate_c2s(
+            ProtocolState::Login => login::translate_c2s_for_target(
+                packet_id,
+                payload,
+                &mut self.session,
+                self.target,
+                &mut self.pending_client_compression,
+            )?,
+            ProtocolState::Configuration => configuration::translate_c2s_for_target(
                 packet_id,
                 payload,
                 &mut self.sunrise_payloads,
                 &mut self.menu_extra_revision,
+                self.target,
             )?,
             ProtocolState::Play => {
                 let mut actions = play::translate_c2s(self, packet_id, payload, registry)?;
@@ -323,10 +372,14 @@ impl ConnectionTranslator {
                             self.menu_extra_revision = 0;
                             actions
                                 .reply_to_sender
-                                .push(configuration::encode_sunrise_payloads_query());
+                                .push(configuration::encode_sunrise_payloads_query_for_target(
+                                    self.target,
+                                ));
                             actions
                                 .reply_to_sender
-                                .push(configuration::encode_menu_extra_query());
+                                .push(configuration::encode_menu_extra_query_for_target(
+                                    self.target,
+                                ));
                         }
                     }
                 }
@@ -338,10 +391,14 @@ impl ConnectionTranslator {
                     self.menu_extra_revision = 0;
                     actions
                         .reply_to_sender
-                        .push(configuration::encode_sunrise_payloads_query());
+                        .push(configuration::encode_sunrise_payloads_query_for_target(
+                            self.target,
+                        ));
                     actions
                         .reply_to_sender
-                        .push(configuration::encode_menu_extra_query());
+                        .push(configuration::encode_menu_extra_query_for_target(
+                            self.target,
+                        ));
                     self.c2s_state = ProtocolState::Configuration;
                     self.s2c_state = ProtocolState::Configuration;
                 }
@@ -354,7 +411,7 @@ impl ConnectionTranslator {
         Ok(actions)
     }
 
-    /// Translate one packet arriving from the NeoForge 767 server bound for the Sunrise 777 client.
+    /// Translate one packet arriving from the NeoForge 767 server bound for the Sunrise 777 or Horizon 779 client.
     pub fn translate_s2c(
         &mut self,
         packet_id: i32,
@@ -363,9 +420,17 @@ impl ConnectionTranslator {
     ) -> WireResult<TranslationActions> {
         let mut actions = match self.s2c_state {
             ProtocolState::Handshake => TranslationActions::drop_packet(),
-            ProtocolState::Status => handshake::translate_status_s2c(packet_id, payload)?,
-            ProtocolState::Login => login::translate_s2c(packet_id, payload, &mut self.session)?,
-            ProtocolState::Configuration => configuration::translate_s2c(
+            ProtocolState::Status => {
+                handshake::translate_status_s2c_for_target(packet_id, payload, self.target)?
+            }
+            ProtocolState::Login => login::translate_s2c_for_target(
+                packet_id,
+                payload,
+                &mut self.session,
+                self.target,
+                &mut self.pending_client_compression,
+            )?,
+            ProtocolState::Configuration => configuration::translate_s2c_for_target(
                 packet_id,
                 payload,
                 &self.session,
@@ -373,6 +438,7 @@ impl ConnectionTranslator {
                 &mut self.negotiator,
                 &mut self.remap,
                 &mut self.sunrise_payloads,
+                self.target,
             )?,
             ProtocolState::Play => play::translate_s2c(self, packet_id, payload, registry)?,
         };
@@ -390,7 +456,10 @@ impl ConnectionTranslator {
                     // still resolve against the Play-era state while Configuration refills `self.remap`.
                     self.s2c_state = ProtocolState::Configuration;
                     if self.c2s_state == ProtocolState::Play {
-                        self.c2s_play_remap = Some(std::mem::take(&mut self.remap));
+                        self.c2s_play_remap = Some(std::mem::replace(
+                            &mut self.remap,
+                            RemapTable::new_for_target(self.target),
+                        ));
                         self.placeholder_entities.clear();
                     } else {
                         self.reset_dimension_state();
@@ -408,10 +477,14 @@ impl ConnectionTranslator {
                         .push(LifecycleEvent::StartConfiguration);
                     actions
                         .forward
-                        .push(configuration::encode_sunrise_payloads_query());
+                        .push(configuration::encode_sunrise_payloads_query_for_target(
+                            self.target,
+                        ));
                     actions
                         .forward
-                        .push(configuration::encode_menu_extra_query());
+                        .push(configuration::encode_menu_extra_query_for_target(
+                            self.target,
+                        ));
                 }
                 _ => {
                     self.s2c_state = next;

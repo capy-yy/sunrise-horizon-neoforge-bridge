@@ -10,12 +10,44 @@ use std::time::Duration;
 
 use crate::api::{global_registry, ChannelFlow, ChannelSpec, SessionInfo};
 use crate::diag;
-use crate::translate::{ConnectionTranslator, ProtocolState, UpstreamTarget};
+use crate::target::TargetKind;
+use crate::translate::{CompressionUpdate, ConnectionTranslator, ProtocolState, UpstreamTarget};
 use crate::wire::{decode_raw_frame, read_raw_frame, write_frame, write_nbt_text, Writer};
 
 const NF_SCHEME_PREFIX: &str = "nf://";
 const MAX_PROBED_SERVERS: usize = 64;
 const MAX_PROBED_CHANNELS_PER_SERVER: usize = 256;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct CompressionState {
+    server_in: Option<i32>,
+    server_out: Option<i32>,
+    client_in: Option<i32>,
+    client_out: Option<i32>,
+}
+
+impl CompressionState {
+    fn apply(&mut self, update: CompressionUpdate) {
+        match update {
+            CompressionUpdate::Both(v) => {
+                self.server_in = v;
+                self.server_out = v;
+                self.client_in = v;
+                self.client_out = v;
+            }
+            CompressionUpdate::ServerOnly(v) => {
+                self.server_in = v;
+                self.server_out = v;
+            }
+            CompressionUpdate::ClientOutbound(v) => {
+                self.client_out = v;
+            }
+            CompressionUpdate::ClientInbound(v) => {
+                self.client_in = v;
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct ProbedChannelStore {
@@ -178,7 +210,7 @@ pub fn resolve_upstream_target(address: &str) -> Option<UpstreamTarget> {
     matched.and_then(|raw| UpstreamTarget::parse(&raw))
 }
 
-/// Mixin entrypoint invoked by `sunrise_client_lib::multiplayer::Screen::click`.
+/// Mixin entrypoint invoked by `Screen::click`.
 ///
 /// Intercepts `nf://...` (and registered server matcher targets), binds an in-process
 /// `127.0.0.1:<port>` translating proxy, and returns `"127.0.0.1:<port>"` (`&'static str`).
@@ -232,6 +264,28 @@ pub fn ensure_proxy_for(upstream: UpstreamTarget) -> io::Result<&'static str> {
     Ok(local_str)
 }
 
+#[cfg(test)]
+fn spawn_proxy_for_target(upstream: UpstreamTarget, target: TargetKind) -> io::Result<String> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let local_port = listener.local_addr()?.port();
+    thread::Builder::new()
+        .name(format!("nf-bridge-test-{local_port}"))
+        .spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(client_stream) = incoming else {
+                    break;
+                };
+                let u = upstream.clone();
+                let _ = thread::Builder::new()
+                    .name("nf-bridge-test-conn".to_owned())
+                    .spawn(move || {
+                        let _ = handle_connection_for_target(client_stream, u, target);
+                    });
+            }
+        })?;
+    Ok(format!("127.0.0.1:{local_port}"))
+}
+
 struct DisconnectGuard {
     session: Arc<Mutex<Option<SessionInfo>>>,
 }
@@ -252,6 +306,14 @@ impl Drop for DisconnectGuard {
 }
 
 fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::Result<()> {
+    handle_connection_for_target(client_stream, upstream, crate::target::TARGET)
+}
+
+fn handle_connection_for_target(
+    client_stream: TcpStream,
+    upstream: UpstreamTarget,
+    target: TargetKind,
+) -> io::Result<()> {
     let _active_session = crate::vanilla_registries::enter_active_session();
     let _ = client_stream.set_nodelay(true);
     let server_addr = upstream.socket_addr();
@@ -260,11 +322,11 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
 
     let extra_channels = lock_or_recover(probed_channels_store()).get(&server_addr);
 
-    let translator = Arc::new(Mutex::new(ConnectionTranslator::with_extra_channels(
-        upstream,
-        extra_channels,
-    )));
-    let compression: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
+    let translator = Arc::new(Mutex::new(
+        ConnectionTranslator::with_extra_channels_for_target(upstream, extra_channels, target),
+    ));
+    let compression: Arc<Mutex<CompressionState>> =
+        Arc::new(Mutex::new(CompressionState::default()));
     let connected_session: Arc<Mutex<Option<SessionInfo>>> = Arc::new(Mutex::new(None));
     let _disconnect_guard = DisconnectGuard {
         session: Arc::clone(&connected_session),
@@ -273,7 +335,7 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
     let client_writer = Arc::new(Mutex::new(client_stream.try_clone()?));
     let server_writer = Arc::new(Mutex::new(server_stream.try_clone()?));
 
-    // C2S pump thread (Sunrise 777 -> NeoForge 767)
+    // C2S pump thread (Sunrise 777 / Horizon 779 -> NeoForge 767)
     let c2s_translator = Arc::clone(&translator);
     let c2s_compression = Arc::clone(&compression);
     let c2s_server_writer = Arc::clone(&server_writer);
@@ -283,7 +345,7 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
 
     let c2s_handle = thread::spawn(move || {
         'c2s: loop {
-            // Read the outer length-prefixed frame BEFORE sampling `c2s_compression`,
+            // Read the outer length-prefixed frame BEFORE sampling `client_in`,
             // because the S2C thread may activate SetCompression while this thread is
             // blocked waiting for `LoginAcknowledged`.
             let raw = match read_raw_frame(&mut client_reader) {
@@ -298,7 +360,7 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
                     break;
                 }
             };
-            let threshold = *lock_or_recover(&c2s_compression);
+            let threshold = lock_or_recover(&c2s_compression).client_in;
             let (packet_id, payload) = match decode_raw_frame(&raw, threshold) {
                 Ok(frame) => frame,
                 Err(e) => {
@@ -328,8 +390,8 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
                             None
                         };
                         // Acquire `c2s_client_writer` before releasing `tr` when replying directly to
-                        // the client (e.g. `sunrise:payloads` Offer echo) so the S2C thread cannot
-                        // overtake it with a subsequent `FinishConfiguration`.
+                        // the client (e.g. `*:payloads` Offer echo) so the S2C thread cannot
+                        // overtake it with a subsequent `FinishConfiguration` or `LoginFinished` update.
                         let guard = if !actions.reply_to_sender.is_empty() {
                             Some(lock_or_recover(&c2s_client_writer))
                         } else {
@@ -353,7 +415,7 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
                     if let Some((disc_id, disc_payload)) =
                         encode_error_disconnect(prev, &e.to_string())
                     {
-                        let thr = *lock_or_recover(&c2s_compression);
+                        let thr = lock_or_recover(&c2s_compression).client_out;
                         {
                             let mut w = lock_or_recover(&c2s_client_writer);
                             let _ = write_frame(&mut *w, disc_id, &disc_payload, thr);
@@ -367,22 +429,27 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
                 }
             };
 
-            let current_threshold = *lock_or_recover(&c2s_compression);
             if let Some(mut w) = client_guard {
+                let client_out = lock_or_recover(&c2s_compression).client_out;
                 for (rep_id, rep_payload) in actions.reply_to_sender {
-                    if write_frame(&mut *w, rep_id, &rep_payload, current_threshold).is_err() {
+                    if write_frame(&mut *w, rep_id, &rep_payload, client_out).is_err() {
                         break 'c2s;
                     }
                 }
             }
+            let server_out = lock_or_recover(&c2s_compression).server_out;
             for (fwd_id, fwd_payload) in actions.forward {
                 let mut w = lock_or_recover(&c2s_server_writer);
-                if let Err(e) = write_frame(&mut *w, fwd_id, &fwd_payload, current_threshold) {
+                if let Err(e) = write_frame(&mut *w, fwd_id, &fwd_payload, server_out) {
                     eprintln!(
                         "[nf-bridge] c2s forward write_frame failed (state={state_after:?}, packet_id=0x{fwd_id:02x} ({fwd_id})): {e}"
                     );
                     break 'c2s;
                 }
+            }
+
+            if let Some(upd) = actions.set_compression {
+                lock_or_recover(&c2s_compression).apply(upd);
             }
 
             if let Some(info) = entered_play {
@@ -404,7 +471,7 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
         let _ = lock_or_recover(&c2s_client_writer).shutdown(Shutdown::Both);
     });
 
-    // S2C pump on current thread (NeoForge 767 -> Sunrise 777)
+    // S2C pump on current thread (NeoForge 767 -> Sunrise 777 / Horizon 779)
     let mut server_reader = server_stream;
     's2c: loop {
         let raw = match read_raw_frame(&mut server_reader) {
@@ -419,7 +486,7 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
                 break;
             }
         };
-        let threshold = *lock_or_recover(&compression);
+        let threshold = lock_or_recover(&compression).server_in;
         let (packet_id, payload) = match decode_raw_frame(&raw, threshold) {
             Ok(frame) => frame,
             Err(e) => {
@@ -437,7 +504,7 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
             let prev = tr.s2c_state;
             let Ok(reg) = global_registry().read() else {
                 eprintln!("[nf-bridge] s2c global_registry lock poisoned (state={prev:?})");
-                break;
+                break 's2c;
             };
             match tr.translate_s2c(packet_id, &payload, &reg) {
                 Ok(a) => {
@@ -463,7 +530,7 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
                 }
                 if let Some((disc_id, disc_payload)) = encode_error_disconnect(prev, &e.to_string())
                 {
-                    let thr = *lock_or_recover(&compression);
+                    let thr = lock_or_recover(&compression).client_out;
                     {
                         let mut w = lock_or_recover(&client_writer);
                         let _ = write_frame(&mut *w, disc_id, &disc_payload, thr);
@@ -489,28 +556,35 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
             );
         }
 
-        let current_threshold = *lock_or_recover(&compression);
-        for (fwd_id, fwd_payload) in actions.forward {
-            let mut w = lock_or_recover(&client_writer);
-            if let Err(e) = write_frame(&mut *w, fwd_id, &fwd_payload, current_threshold) {
-                eprintln!(
-                    "[nf-bridge] s2c forward write_frame failed (state={state_after:?}, packet_id=0x{fwd_id:02x} ({fwd_id})): {e}"
-                );
-                break 's2c;
-            }
-        }
-        for (rep_id, rep_payload) in actions.reply_to_sender {
-            let mut w = lock_or_recover(&server_writer);
-            if let Err(e) = write_frame(&mut *w, rep_id, &rep_payload, current_threshold) {
-                eprintln!(
-                    "[nf-bridge] s2c reply write_frame failed (state={state_after:?}, packet_id=0x{rep_id:02x} ({rep_id})): {e}"
-                );
-                break 's2c;
+        if !actions.reply_to_sender.is_empty() {
+            let server_out = lock_or_recover(&compression).server_out;
+            for (rep_id, rep_payload) in actions.reply_to_sender {
+                let mut w = lock_or_recover(&server_writer);
+                if let Err(e) = write_frame(&mut *w, rep_id, &rep_payload, server_out) {
+                    eprintln!(
+                        "[nf-bridge] s2c reply write_frame failed (state={state_after:?}, packet_id=0x{rep_id:02x} ({rep_id})): {e}"
+                    );
+                    break 's2c;
+                }
             }
         }
 
-        if let Some(new_threshold) = actions.set_compression {
-            *lock_or_recover(&compression) = new_threshold;
+        // Hold `client_writer` across forwarding AND updating `compression` so the C2S thread
+        // cannot overtake `LoginFinished` with an uncompressed `*:payloads` Query.
+        if !actions.forward.is_empty() || actions.set_compression.is_some() {
+            let mut w = lock_or_recover(&client_writer);
+            let client_out = lock_or_recover(&compression).client_out;
+            for (fwd_id, fwd_payload) in actions.forward {
+                if let Err(e) = write_frame(&mut *w, fwd_id, &fwd_payload, client_out) {
+                    eprintln!(
+                        "[nf-bridge] s2c forward write_frame failed (state={state_after:?}, packet_id=0x{fwd_id:02x} ({fwd_id})): {e}"
+                    );
+                    break 's2c;
+                }
+            }
+            if let Some(upd) = actions.set_compression {
+                lock_or_recover(&compression).apply(upd);
+            }
         }
 
         if let Some(session_info) = lifecycle_session {
@@ -654,9 +728,12 @@ mod tests {
             assert_eq!(id, 0x03);
         });
 
-        let nf_addr = format!("nf://127.0.0.1:{server_port}");
-        let proxy_addr = rewrite_join_address(&nf_addr);
-        let mut client = TcpStream::connect(proxy_addr).unwrap();
+        let proxy_addr = spawn_proxy_for_target(
+            UpstreamTarget::parse(&format!("127.0.0.1:{server_port}")).unwrap(),
+            TargetKind::Sunrise777,
+        )
+        .unwrap();
+        let mut client = TcpStream::connect(&proxy_addr).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 
         // Client sends 777 Handshake.
@@ -744,9 +821,12 @@ mod tests {
             assert_eq!(id, 0x03);
         });
 
-        let nf_addr = format!("nf://127.0.0.1:{server_port}");
-        let proxy_addr = rewrite_join_address(&nf_addr);
-        let mut client = TcpStream::connect(proxy_addr).unwrap();
+        let proxy_addr = spawn_proxy_for_target(
+            UpstreamTarget::parse(&format!("127.0.0.1:{server_port}")).unwrap(),
+            TargetKind::Sunrise777,
+        )
+        .unwrap();
+        let mut client = TcpStream::connect(&proxy_addr).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 
         let mut hs = Writer::new();
@@ -896,9 +976,12 @@ mod tests {
             assert_eq!(id, 0x03);
         });
 
-        let nf_addr = format!("nf://127.0.0.1:{server_port}");
-        let proxy_addr = rewrite_join_address(&nf_addr);
-        let mut client = TcpStream::connect(proxy_addr).unwrap();
+        let proxy_addr = spawn_proxy_for_target(
+            UpstreamTarget::parse(&format!("127.0.0.1:{server_port}")).unwrap(),
+            TargetKind::Sunrise777,
+        )
+        .unwrap();
+        let mut client = TcpStream::connect(&proxy_addr).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 
         let mut hs = Writer::new();
@@ -1050,7 +1133,11 @@ mod tests {
             assert_eq!(payload, vec![7; 8]);
         });
 
-        let proxy_addr = rewrite_join_address(&format!("nf://127.0.0.1:{server_port}")).to_owned();
+        let proxy_addr = spawn_proxy_for_target(
+            UpstreamTarget::parse(&format!("127.0.0.1:{server_port}")).unwrap(),
+            TargetKind::Sunrise777,
+        )
+        .unwrap();
         let mut client = TcpStream::connect(proxy_addr).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut hs = Writer::new();
@@ -1133,7 +1220,11 @@ mod tests {
                 .unwrap();
         });
 
-        let proxy_addr = rewrite_join_address(&format!("nf://127.0.0.1:{server_port}")).to_owned();
+        let proxy_addr = spawn_proxy_for_target(
+            UpstreamTarget::parse(&format!("127.0.0.1:{server_port}")).unwrap(),
+            TargetKind::Sunrise777,
+        )
+        .unwrap();
         let mut client = TcpStream::connect(proxy_addr).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut hs = Writer::new();
@@ -1267,7 +1358,11 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         });
 
-        let proxy_addr = rewrite_join_address(&format!("nf://127.0.0.1:{server_port}")).to_owned();
+        let proxy_addr = spawn_proxy_for_target(
+            UpstreamTarget::parse(&format!("127.0.0.1:{server_port}")).unwrap(),
+            TargetKind::Sunrise777,
+        )
+        .unwrap();
         let mut client = TcpStream::connect(proxy_addr).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut hs = Writer::new();
@@ -1315,5 +1410,195 @@ mod tests {
         assert_eq!(on_respawn.load(Ordering::SeqCst), 1);
         assert_eq!(on_reconfig.load(Ordering::SeqCst), 1);
         assert_eq!(on_disconnect.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn end_to_end_tcp_proxy_horizon_779_split_compression_and_explode() {
+        use crate::translate::{audio_fx, login, play};
+        use crate::wire::{self, Reader, Writer};
+
+        // 1. Status ping rewrites protocol 767 -> 779.
+        let status_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let status_port = status_listener.local_addr().unwrap().port();
+        let status_server = thread::spawn(move || {
+            let (mut sock, _) = status_listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (id, hs) = wire::read_frame(&mut sock, None).unwrap();
+            assert_eq!(id, 0x00);
+            assert_eq!(Reader::new(&hs).varint().unwrap(), 767);
+            assert_eq!(wire::read_frame(&mut sock, None).unwrap().0, 0x00);
+            let mut resp = Writer::new();
+            resp.string(r#"{"version":{"name":"NeoForge 1.21.1","protocol":767}}"#);
+            wire::write_frame(&mut sock, 0x00, &resp.data, None).unwrap();
+        });
+        let status_proxy = spawn_proxy_for_target(
+            UpstreamTarget::parse(&format!("127.0.0.1:{status_port}")).unwrap(),
+            TargetKind::Horizon779,
+        )
+        .unwrap();
+        let mut sc = TcpStream::connect(&status_proxy).unwrap();
+        sc.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut shs = Writer::new();
+        shs.varint(779);
+        shs.string("127.0.0.1");
+        shs.u16(25565);
+        shs.varint(1); // status
+        wire::write_frame(&mut sc, 0x00, &shs.data, None).unwrap();
+        wire::write_frame(&mut sc, 0x00, &[], None).unwrap();
+        let (sid, spayload) = wire::read_frame(&mut sc, None).unwrap();
+        assert_eq!(sid, 0x00);
+        assert!(Reader::new(&spayload)
+            .string(4096)
+            .unwrap()
+            .contains("\"protocol\":779"));
+        drop(sc);
+        status_server.join().unwrap();
+
+        // 2. Full Login (split compression) -> Configuration (horizon:payloads) -> Play (Login + Explode + AddEntityMotion).
+        let server_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_port = server_listener.local_addr().unwrap().port();
+        let server_thread = thread::spawn(move || {
+            let (mut sock, _) = server_listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+            let (id, hs) = wire::read_frame(&mut sock, None).unwrap();
+            assert_eq!(id, 0x00);
+            assert_eq!(Reader::new(&hs).varint().unwrap(), 767);
+            assert_eq!(wire::read_frame(&mut sock, None).unwrap().0, 0x00); // Hello
+
+            // NeoForge activates compression immediately upon SetupCompression (threshold 256).
+            let mut comp = Writer::new();
+            comp.varint(256);
+            wire::write_frame(&mut sock, 0x03, &comp.data, None).unwrap();
+
+            // Server sends LoginFinished compressed.
+            let mut lf = Writer::new();
+            lf.bytes(&[0x77; 16]);
+            lf.string("HorizonTester");
+            lf.varint(0);
+            lf.bool(true);
+            wire::write_frame(&mut sock, 0x02, &lf.data, Some(256)).unwrap();
+
+            // Expect server-compressed LoginAcknowledged.
+            assert_eq!(wire::read_frame(&mut sock, Some(256)).unwrap().0, 0x03);
+            wire::write_frame(&mut sock, 0x03, &[], Some(256)).unwrap(); // FinishConfiguration
+            assert_eq!(wire::read_frame(&mut sock, Some(256)).unwrap().0, 0x03); // FinishAck
+
+            // Send Play Login (entity_id = 42).
+            let mut lw = Writer::new();
+            lw.i32(42);
+            lw.bool(false);
+            lw.varint(1);
+            lw.string("minecraft:overworld");
+            lw.varint(20);
+            lw.varint(10);
+            lw.varint(10);
+            lw.bool(false);
+            lw.bool(true);
+            lw.bool(false);
+            lw.varint(0);
+            lw.string("minecraft:overworld");
+            lw.i64(0);
+            lw.u8(0);
+            lw.i8(-1);
+            lw.bool(false);
+            lw.bool(false);
+            lw.bool(false);
+            lw.varint(0);
+            lw.bool(false);
+            wire::write_frame(&mut sock, play::s2c_767::LOGIN, &lw.data, Some(256)).unwrap();
+
+            // Send Play Explode with non-zero knockback.
+            let mut ew = Writer::new();
+            ew.f64(1.0);
+            ew.f64(64.0);
+            ew.f64(2.0);
+            ew.f32(3.0);
+            ew.varint(0);
+            ew.f32(0.5);
+            ew.f32(0.75);
+            ew.f32(-0.5);
+            ew.varint(0); // KEEP
+            ew.varint(22); // explosion
+            ew.varint(21); // explosion_emitter
+            ew.varint(0);
+            ew.string("minecraft:entity.generic.explode");
+            ew.bool(false);
+            wire::write_frame(&mut sock, audio_fx::ids_767::EXPLODE, &ew.data, Some(256)).unwrap();
+            thread::sleep(Duration::from_millis(50));
+        });
+
+        let proxy_addr = spawn_proxy_for_target(
+            UpstreamTarget::parse(&format!("127.0.0.1:{server_port}")).unwrap(),
+            TargetKind::Horizon779,
+        )
+        .unwrap();
+        let mut client = TcpStream::connect(&proxy_addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let mut hs = Writer::new();
+        hs.varint(779);
+        hs.string("127.0.0.1");
+        hs.u16(25565);
+        hs.varint(2);
+        wire::write_frame(&mut client, 0x00, &hs.data, None).unwrap();
+
+        let mut hello = Writer::new();
+        hello.string("HorizonTester");
+        hello.bytes(&[0x77; 16]);
+        wire::write_frame(&mut client, 0x00, &hello.data, None).unwrap();
+
+        // SetupCompression arrives uncompressed; Horizon does NOT enable compression yet!
+        let (cid, cp) = wire::read_frame(&mut client, None).unwrap();
+        assert_eq!(cid, 0x03);
+        assert_eq!(Reader::new(&cp).varint().unwrap(), 256);
+
+        // LoginFinished also arrives uncompressed with trailing options = OPTION_COMPRESSION (2)!
+        let (lf_id, lf_payload) = wire::read_frame(&mut client, None).unwrap();
+        assert_eq!(lf_id, 0x02);
+        let mut lfr = Reader::new(&lf_payload);
+        assert_eq!(lfr.bytes(16).unwrap(), &[0x77; 16]);
+        assert_eq!(lfr.string(16).unwrap(), "HorizonTester");
+        assert_eq!(lfr.varint().unwrap(), 0);
+        assert_eq!(lfr.uuid().unwrap(), 0u128);
+        assert_eq!(lfr.u8().unwrap(), login::OPTION_COMPRESSION);
+        assert_eq!(lfr.remaining(), 0);
+
+        // Horizon now enables inbound compression, sends LoginAcknowledged UNCOMPRESSED,
+        // and then enables outbound compression.
+        wire::write_frame(&mut client, 0x03, &[], None).unwrap();
+
+        // Proactive horizon:payloads and horizon:menu_extra queries arrive COMPRESSED.
+        let (q_id, q_payload) = wire::read_frame(&mut client, Some(256)).unwrap();
+        assert_eq!(q_id, 0x01);
+        assert_eq!(
+            Reader::new(&q_payload).string(64).unwrap(),
+            "horizon:payloads"
+        );
+        let (mq_id, mq_payload) = wire::read_frame(&mut client, Some(256)).unwrap();
+        assert_eq!(mq_id, 0x01);
+        assert_eq!(
+            Reader::new(&mq_payload).string(64).unwrap(),
+            "horizon:menu_extra"
+        );
+
+        let mut offer = Writer::new();
+        offer.string("horizon:payloads");
+        offer.bytes(&[0x01, 0x01, 0x00]);
+        wire::write_frame(&mut client, 0x02, &offer.data, Some(256)).unwrap();
+
+        assert_eq!(wire::read_frame(&mut client, Some(256)).unwrap().0, 0x01); // echoed Offer
+        assert_eq!(wire::read_frame(&mut client, Some(256)).unwrap().0, 0x03); // FinishConfiguration
+        wire::write_frame(&mut client, 0x03, &[], Some(256)).unwrap(); // FinishAck
+
+        // Play Login arrives as ID 51, Explode as ID 37, AddEntityMotion as ID 2.
+        assert_eq!(wire::read_frame(&mut client, Some(256)).unwrap().0, 51);
+        assert_eq!(wire::read_frame(&mut client, Some(256)).unwrap().0, 37);
+        let (motion_id, motion_payload) = wire::read_frame(&mut client, Some(256)).unwrap();
+        assert_eq!(motion_id, 2);
+        assert_eq!(Reader::new(&motion_payload).varint().unwrap(), 42);
+
+        drop(client);
+        server_thread.join().unwrap();
     }
 }

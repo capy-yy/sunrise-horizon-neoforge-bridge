@@ -145,6 +145,7 @@ pub fn map_vanilla_block_state_767_to_777(state_id: u32) -> Option<u32> {
 /// Translate a vanilla 1.21.1 (`767`) item ID to its Sunrise 26.3 (`777`) item ID.
 /// Returns `None` for negative or modded item IDs (`> VANILLA_1_21_1_MAX_ITEM_ID`).
 #[inline]
+#[allow(dead_code)]
 pub fn map_vanilla_item_767_to_777(item_id: i32) -> Option<i32> {
     let id = u32::try_from(item_id).ok()?;
     let mapped = lookup_run(ITEM_RUNS_767_TO_777, id)? as i32;
@@ -153,15 +154,44 @@ pub fn map_vanilla_item_767_to_777(item_id: i32) -> Option<i32> {
     ))
 }
 
+/// Translate a vanilla 1.21.1 (`767`) item ID to the target protocol (`777` or `779`) item ID.
+#[inline]
+pub(crate) fn map_vanilla_item_767_for_target(
+    item_id: i32,
+    target: crate::target::TargetKind,
+) -> Option<i32> {
+    let id = u32::try_from(item_id).ok()?;
+    let static_777 = lookup_run(ITEM_RUNS_767_TO_777, id)? as i32;
+    Some(crate::vanilla_registries::runtime_or_target_id(
+        "item", static_777, target,
+    ))
+}
+
 /// Translate a vanilla 1.21.1 (`767`) entity type ID to its Sunrise 26.3 (`777`) entity type ID.
 /// Returns `None` for negative or modded entity type IDs (`> VANILLA_1_21_1_MAX_ENTITY_ID`).
 #[inline]
+#[allow(dead_code)]
 pub fn map_vanilla_entity_767_to_777(entity_type_id: i32) -> Option<i32> {
     let id = u32::try_from(entity_type_id).ok()?;
     let mapped = lookup_run(ENTITY_RUNS_767_TO_777, id)? as i32;
     Some(crate::vanilla_registries::runtime_remap_static_777(
         "entity_type",
         mapped,
+    ))
+}
+
+/// Translate a vanilla 1.21.1 (`767`) entity type ID to the target protocol (`777` or `779`) ID.
+#[inline]
+pub(crate) fn map_vanilla_entity_767_for_target(
+    entity_type_id: i32,
+    target: crate::target::TargetKind,
+) -> Option<i32> {
+    let id = u32::try_from(entity_type_id).ok()?;
+    let static_777 = lookup_run(ENTITY_RUNS_767_TO_777, id)? as i32;
+    Some(crate::vanilla_registries::runtime_or_target_id(
+        "entity_type",
+        static_777,
+        target,
     ))
 }
 

@@ -64,7 +64,36 @@ mod id_777 {
     pub const DUST_PILLAR: i32 = 121;
 }
 
+/// Resolve `minecraft:poof` in `remap`'s target (`777` or `779`) ID space.
+#[inline]
+pub(crate) fn poof_particle_id_for_target(remap: &RemapTable) -> i32 {
+    remap
+        .target_particle_name("minecraft:poof")
+        .unwrap_or_else(|| {
+            if remap.target.is_horizon_779() {
+                crate::translate::v779_ids::particle_type_up(id_777::POOF)
+            } else {
+                id_777::POOF
+            }
+        })
+}
+
+/// Resolve `minecraft:smoke` in `remap`'s target (`777` or `779`) ID space.
+#[inline]
+pub(crate) fn smoke_particle_id_for_target(remap: &RemapTable) -> i32 {
+    remap
+        .target_particle_name("minecraft:smoke")
+        .unwrap_or_else(|| {
+            if remap.target.is_horizon_779() {
+                crate::translate::v779_ids::particle_type_up(id_777::SMOKE)
+            } else {
+                id_777::SMOKE
+            }
+        })
+}
+
 /// Resolve `minecraft:poof` through the runtime registry, falling back to static `69`.
+#[cfg(test)]
 #[inline]
 pub(crate) fn poof_particle_id_777() -> i32 {
     crate::vanilla_registries::vanilla_particle_name_to_777("minecraft:poof")
@@ -72,6 +101,7 @@ pub(crate) fn poof_particle_id_777() -> i32 {
 }
 
 /// Resolve `minecraft:smoke` through the runtime registry, falling back to static `72`.
+#[cfg(test)]
 #[inline]
 pub(crate) fn smoke_particle_id_777() -> i32 {
     crate::vanilla_registries::vanilla_particle_name_to_777("minecraft:smoke")
@@ -96,7 +126,7 @@ fn pack_opaque_rgb(r: f32, g: f32, b: f32) -> i32 {
         | float_channel_to_u8(b)) as i32
 }
 
-/// Translate one `767` `ParticleTypes.STREAM_CODEC` entry into `777` wire format.
+/// Translate one `767` `ParticleTypes.STREAM_CODEC` entry into `777`/`779` wire format.
 ///
 /// Returns `Ok(true)` if `r` stayed aligned at the end of the particle, `Ok(false)` if an
 /// `item` particle contained an unknown/modded data component that drained the buffer, or
@@ -122,7 +152,7 @@ pub fn translate_particle_options_767_to_777(
                 if let Some(bytes) = decoded.replacement_777 {
                     w.bytes(&bytes);
                 } else {
-                    w.varint(poof_particle_id_777());
+                    w.varint(poof_particle_id_for_target(remap));
                 }
                 return Ok(true);
             }
@@ -184,15 +214,15 @@ pub fn translate_particle_options_767_to_777(
             let count = r.clone().varint()?;
             if count <= 0 {
                 // Consume empty slot count and emit a valid parameterless particle
-                // because 777's `ItemStackTemplate` forbids count == 0 / air.
+                // because 777/779's `ItemStackTemplate` forbids count == 0 / air.
                 let _ = r.varint()?;
-                w.varint(poof_particle_id_777());
+                w.varint(poof_particle_id_for_target(remap));
             } else {
                 let mut tmp = Writer::new();
                 synced = item::translate_slot_to_template_767_to_777(r, &mut tmp, remap, registry)?;
                 let mapped_item = Reader::new(&tmp.data).varint()?;
                 if mapped_item <= 0 {
-                    w.varint(poof_particle_id_777());
+                    w.varint(poof_particle_id_for_target(remap));
                 } else {
                     w.varint(id_777);
                     w.bytes(&tmp.data);

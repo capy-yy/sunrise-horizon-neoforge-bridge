@@ -1,7 +1,8 @@
 //! Handshake (`777 -> 767`) and Status (`767 -> 777`) packet translation.
 
+use crate::target::TargetKind;
 use crate::translate::{
-    PROTOCOL_NEOFORGE_767, PROTOCOL_SUNRISE_777, ProtocolState, TranslationActions, UpstreamTarget,
+    PROTOCOL_NEOFORGE_767, ProtocolState, TranslationActions, UpstreamTarget,
 };
 use crate::wire::{Reader, WireResult, Writer};
 
@@ -10,7 +11,7 @@ const INTENT_LOGIN: i32 = 2;
 const INTENT_TRANSFER: i32 = 3;
 
 /// Translate C->S Handshake `Intention` (id `0x00`):
-/// Rewrite protocol `777` -> `767` and replace the local proxy address with the clean
+/// Rewrite protocol `777`/`779` -> `767` and replace the local proxy address with the clean
 /// upstream NeoForge `host` and `port`.
 pub fn translate_c2s(
     packet_id: i32,
@@ -48,13 +49,23 @@ pub fn translate_c2s(
 
 /// Translate S->C Status packets: rewrite `"protocol":767` -> `"protocol":777` in
 /// `StatusResponse` (id `0x00`) so Sunrise displays the NeoForge server as compatible.
+#[cfg(test)]
 pub fn translate_status_s2c(packet_id: i32, payload: &[u8]) -> WireResult<TranslationActions> {
+    translate_status_s2c_for_target(packet_id, payload, TargetKind::Sunrise777)
+}
+
+/// Translate S->C Status packets for `target` (`767` -> `777` or `779`).
+pub fn translate_status_s2c_for_target(
+    packet_id: i32,
+    payload: &[u8],
+    target: TargetKind,
+) -> WireResult<TranslationActions> {
     if packet_id != 0 {
         return Ok(TranslationActions::forward_one(packet_id, payload.to_vec()));
     }
     let mut r = Reader::new(payload);
     let json = r.string(1_048_576)?;
-    let rewritten = rewrite_status_protocol(&json, PROTOCOL_NEOFORGE_767, PROTOCOL_SUNRISE_777);
+    let rewritten = rewrite_status_protocol(&json, PROTOCOL_NEOFORGE_767, target.protocol_version());
     let mut w = Writer::with_capacity(rewritten.len() + 5);
     w.string(&rewritten);
     Ok(TranslationActions::forward_one(0, w.data))
@@ -110,5 +121,15 @@ mod tests {
         let mut r = Reader::new(&actions.forward[0].1);
         let out = r.string(32767).unwrap();
         assert!(out.contains("\"protocol\":777"));
+    }
+
+    #[test]
+    fn rewrites_status_response_protocol_767_to_779() {
+        let mut w = Writer::new();
+        w.string(r#"{"version":{"name":"NeoForge 1.21.1","protocol":767},"players":{"max":20,"online":1}}"#);
+        let actions = translate_status_s2c_for_target(0, &w.data, TargetKind::Horizon779).unwrap();
+        let mut r = Reader::new(&actions.forward[0].1);
+        let out = r.string(32767).unwrap();
+        assert!(out.contains("\"protocol\":779"));
     }
 }

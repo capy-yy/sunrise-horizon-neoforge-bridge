@@ -12,6 +12,7 @@ use crate::api::{
 };
 use crate::diag;
 use crate::remap::RemapTable;
+use crate::target::TargetKind;
 use crate::translate::{item, particle, text};
 use crate::vanilla_registries::{is_ageable_mob_767, ENTITY_767_PLAYER};
 use crate::wire::{read_nbt_value, NbtValue, Reader, WireError, WireResult, Writer};
@@ -60,6 +61,7 @@ mod entity_767 {
     pub const TRIDENT: i32 = 109;
     pub const TURTLE: i32 = 111;
     pub const WOLF: i32 = 122;
+    pub const ZOMBIE_VILLAGER: i32 = 126;
 }
 
 /// `EntityDataSerializers` IDs in protocol `767` (`1.21.1`, `ajy.class` registration order).
@@ -183,7 +185,12 @@ fn standard_or_drop(index_777: Option<u8>) -> EntryAction {
     }
 }
 
-fn classify_entry(entity_type_767: Option<i32>, index_767: u8, ser_767: i32) -> EntryAction {
+fn classify_entry(
+    entity_type_767: Option<i32>,
+    index_767: u8,
+    ser_767: i32,
+    target: TargetKind,
+) -> EntryAction {
     let Some(et) = entity_type_767 else {
         return standard_or_drop(Some(index_767));
     };
@@ -312,6 +319,13 @@ fn classify_entry(entity_type_767: Option<i32>, index_767: u8, ser_767: i32) -> 
             21 => EntryAction::Drop,
             idx => standard_or_drop(Some(idx)),
         },
+        // Horizon 26.4.1 inserted `Zombie.DATA_FROSTBITE_CONVERSION_ID` at index 19,
+        // shifting `ZombieVillager`'s own indices 19..=21 up by +1.
+        entity_767::ZOMBIE_VILLAGER
+            if target.is_horizon_779() && (19..=21).contains(&index_767) =>
+        {
+            standard_or_drop(shift_checked(index_767, 1))
+        }
         // Standard 1.21.1 AgeableMob subclasses: `AGE_LOCKED` inserted at 17 in 777 shifts >=17 by +1.
         _ if is_ageable_mob_767(et) && index_767 >= 17 => {
             standard_or_drop(shift_checked(index_767, 1))
@@ -522,7 +536,7 @@ pub fn translate_set_entity_data_767_to_777_with_context(
                 EntryAction::Drop
             }
         } else {
-            classify_entry(entity_type_767, index_767, ser_767)
+            classify_entry(entity_type_767, index_767, ser_767, remap.target)
         };
 
         let val_start = r.rest();
@@ -2005,5 +2019,56 @@ mod tests {
         assert!(r.bool().unwrap());
         assert_eq!(r.u8().unwrap(), END_OF_DATA);
         assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn horizon_779_shifts_zombie_villager_indices_19_to_21() {
+        assert_eq!(
+            crate::vanilla_registries::vanilla_entity_767_name(entity_767::ZOMBIE_VILLAGER),
+            Some("minecraft:zombie_villager")
+        );
+        let reg = BridgeRegistry::new();
+        let mut src = Writer::new();
+        src.varint(7);
+        for idx in [19u8, 20, 21] {
+            src.u8(idx);
+            src.varint(ser_767::BOOLEAN);
+            src.bool(true);
+        }
+        src.u8(END_OF_DATA);
+
+        let remap_777 = RemapTable::new_for_target(TargetKind::Sunrise777);
+        let out_777 = translate_set_entity_data_767_to_777(
+            &src.data,
+            Some(entity_767::ZOMBIE_VILLAGER),
+            &remap_777,
+            &reg,
+        )
+        .unwrap();
+        let mut r777 = Reader::new(&out_777);
+        assert_eq!(r777.varint().unwrap(), 7);
+        for expected in [19u8, 20, 21] {
+            assert_eq!(r777.u8().unwrap(), expected);
+            assert_eq!(r777.varint().unwrap(), ser_777::BOOLEAN);
+            assert!(r777.bool().unwrap());
+        }
+        assert_eq!(r777.u8().unwrap(), END_OF_DATA);
+
+        let remap_779 = RemapTable::new_for_target(TargetKind::Horizon779);
+        let out_779 = translate_set_entity_data_767_to_777(
+            &src.data,
+            Some(entity_767::ZOMBIE_VILLAGER),
+            &remap_779,
+            &reg,
+        )
+        .unwrap();
+        let mut r779 = Reader::new(&out_779);
+        assert_eq!(r779.varint().unwrap(), 7);
+        for expected in [20u8, 21, 22] {
+            assert_eq!(r779.u8().unwrap(), expected);
+            assert_eq!(r779.varint().unwrap(), ser_777::BOOLEAN);
+            assert!(r779.bool().unwrap());
+        }
+        assert_eq!(r779.u8().unwrap(), END_OF_DATA);
     }
 }

@@ -6,8 +6,7 @@
 //! Mirrors Sunrise `crates/sunrise-protocol/src/hash_ops.rs` and `item/hash.rs` byte-for-byte.
 
 use crate::remap::RemapTable;
-use crate::translate::item::{id_777, HashedSlot777};
-use crate::vanilla_registries::vanilla_sound_name_to_777;
+use crate::translate::item::{self, id_777, HashedSlot777};
 use crate::wire::{read_nbt_value, NbtValue, Reader, WireResult};
 
 const CRC32C_TABLE: [u32; 256] = {
@@ -338,14 +337,17 @@ pub fn fingerprint_777_patch(
             continue;
         }
         let hash = hash_component_777(*id, bytes, remap).map(HashCode::as_int);
-        fp_added.push((*id, hash));
+        fp_added.push((item::wire_component_id_up(*id, remap.target), hash));
     }
     let mut fp_removed = Vec::with_capacity(removed.len());
     for &id in removed {
-        if is_transient_777(id) || fp_removed.contains(&id) {
+        if is_transient_777(id) {
             continue;
         }
-        fp_removed.push(id);
+        let wire_id = item::wire_component_id_up(id, remap.target);
+        if !fp_removed.contains(&wire_id) {
+            fp_removed.push(wire_id);
+        }
     }
     ComponentFingerprint {
         added: fp_added,
@@ -430,7 +432,8 @@ fn hash_component_777(id: i32, bytes: &[u8], remap: &RemapTable) -> Option<HashC
             let mut hidden = Vec::with_capacity(n.min(32));
             let mut seen = Vec::with_capacity(n.min(32));
             for _ in 0..n {
-                let comp_id = r.varint().ok()?;
+                let wire_id = r.varint().ok()?;
+                let comp_id = item::wire_component_id_down(wire_id, remap.target)?;
                 if seen.contains(&comp_id) {
                     continue;
                 }
@@ -470,7 +473,7 @@ fn hash_component_777(id: i32, bytes: &[u8], remap: &RemapTable) -> Option<HashC
         }
         id_777::EQUIPPABLE => {
             let slot = pick_str(&EQUIP_SLOTS_WIRE, r.varint().ok()?)?;
-            let equip_sound = read_sound_ident(&mut r)?;
+            let equip_sound = read_sound_ident(&mut r, remap)?;
             let asset_id = read_opt_ident(&mut r)?;
             let overlay = read_opt_ident(&mut r)?;
             let has_entities = r.bool().ok()?;
@@ -483,7 +486,7 @@ fn hash_component_777(id: i32, bytes: &[u8], remap: &RemapTable) -> Option<HashC
             let damage_on_hurt = r.bool().ok()?;
             let equip_on_interact = r.bool().ok()?;
             let can_be_sheared = r.bool().ok()?;
-            let shearing_sound = read_sound_ident(&mut r)?;
+            let shearing_sound = read_sound_ident(&mut r, remap)?;
 
             let mut rec = RecordHash::new().field("slot", slot);
             if equip_sound != "minecraft:item.armor.equip_generic" {
@@ -729,7 +732,7 @@ fn read_opt_ident(r: &mut Reader<'_>) -> Option<Option<String>> {
     }
 }
 
-fn read_sound_ident(r: &mut Reader<'_>) -> Option<String> {
+fn read_sound_ident(r: &mut Reader<'_>, remap: &RemapTable) -> Option<String> {
     match r.varint().ok()? {
         0 => {
             let name = normalize_ident(&r.string(32767).ok()?);
@@ -741,13 +744,13 @@ fn read_sound_ident(r: &mut Reader<'_>) -> Option<String> {
             Some(name)
         }
         holder if holder > 0 => {
-            let id_777 = holder - 1;
-            let equip_generic = vanilla_sound_name_to_777("minecraft:item.armor.equip_generic")?;
-            if id_777 == equip_generic {
+            let wire_id = holder - 1;
+            let equip_generic = remap.target_sound_name("minecraft:item.armor.equip_generic")?;
+            if wire_id == equip_generic {
                 return Some("minecraft:item.armor.equip_generic".to_owned());
             }
-            let shears_snip = vanilla_sound_name_to_777("minecraft:item.shears.snip")?;
-            if id_777 == shears_snip {
+            let shears_snip = remap.target_sound_name("minecraft:item.shears.snip")?;
+            if wire_id == shears_snip {
                 return Some("minecraft:item.shears.snip".to_owned());
             }
             None
@@ -899,7 +902,7 @@ mod tests {
         // raw.rs:821 ("equippable", 32, "00470000000101010000a80b", -352294351)
         let mut ew = Writer::new();
         ew.varint(0); // mainhand
-        ew.varint(vanilla_sound_name_to_777("minecraft:item.armor.equip_generic").unwrap() + 1);
+        ew.varint(crate::vanilla_registries::vanilla_sound_name_to_777("minecraft:item.armor.equip_generic").unwrap() + 1);
         ew.bool(false);
         ew.bool(false);
         ew.bool(false);
@@ -908,7 +911,7 @@ mod tests {
         ew.bool(true);
         ew.bool(false);
         ew.bool(false);
-        ew.varint(vanilla_sound_name_to_777("minecraft:item.shears.snip").unwrap() + 1);
+        ew.varint(crate::vanilla_registries::vanilla_sound_name_to_777("minecraft:item.shears.snip").unwrap() + 1);
         let efp = fingerprint_777_patch(&[(id_777::EQUIPPABLE, ew.data)], &[], &remap);
         assert_eq!(efp.added, vec![(id_777::EQUIPPABLE, Some(-352_294_351))]);
     }

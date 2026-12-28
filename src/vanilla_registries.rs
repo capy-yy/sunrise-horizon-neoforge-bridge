@@ -6654,14 +6654,116 @@ pub(crate) fn runtime_remap_static_777(registry: &str, static_777: i32) -> i32 {
     .unwrap_or(static_777)
 }
 
+/// Return whether a target (`777` or `779`) block state carries a non-empty vanilla fluid.
+#[allow(dead_code)]
 #[inline]
-fn runtime_item_777_to_767(item_id_777: i32) -> Option<Option<i32>> {
+pub fn is_fluid_bearing_block_state(state_id: u32, target: crate::target::TargetKind) -> bool {
+    if target.is_horizon_779() {
+        let Some(state_777) = crate::translate::v779_ids::block_state_down(state_id) else {
+            return false;
+        };
+        is_fluid_bearing_block_state_777(state_777)
+    } else {
+        is_fluid_bearing_block_state_777(state_id)
+    }
+}
+
+#[inline]
+pub(crate) fn runtime_or_target_id(
+    registry: &str,
+    static_777: i32,
+    target: crate::target::TargetKind,
+) -> i32 {
+    if let Some(rt_id) = with_runtime_registries(|rt| {
+        rt.static_777_to_runtime
+            .get(registry)
+            .and_then(|m| m.get(&static_777))
+            .copied()
+    })
+    .flatten()
+    {
+        return rt_id;
+    }
+    if target.is_horizon_779() {
+        crate::translate::v779_ids::remap_static_up(registry, static_777)
+    } else {
+        static_777
+    }
+}
+
+#[inline]
+pub(crate) fn runtime_item_777_to_767(item_id_777: i32) -> Option<Option<i32>> {
     with_runtime_registries(|rt| rt.item_777_to_767.get(&item_id_777).copied()).flatten()
 }
 
 #[inline]
-fn runtime_mob_effect_777_to_767(effect_id_777: i32) -> Option<Option<i32>> {
+pub(crate) fn runtime_mob_effect_777_to_767(effect_id_777: i32) -> Option<Option<i32>> {
     with_runtime_registries(|rt| rt.mob_effect_777_to_767.get(&effect_id_777).copied()).flatten()
+}
+
+#[inline]
+pub(crate) fn static_map_vanilla_item_777_to_767(item_id_777: i32) -> Option<i32> {
+    lookup_run_i32(ITEM_RUNS_777_TO_767, item_id_777)
+}
+
+#[inline]
+pub(crate) fn static_map_vanilla_mob_effect_777_to_767(effect_id_777: i32) -> Option<i32> {
+    lookup_run_i32(MOB_EFFECT_RUNS_777_TO_767, effect_id_777)
+}
+
+#[inline]
+pub(crate) fn static_map_vanilla_registry_767_for_target(
+    registry: &str,
+    id_767: i32,
+    target: crate::target::TargetKind,
+) -> Option<i32> {
+    let static_777 = match registry {
+        "block" => lookup_run(BLOCK_RUNS_767_TO_777, u32::try_from(id_767).ok()?)? as i32,
+        "item" => return crate::vanilla_map::map_vanilla_item_767_for_target(id_767, target),
+        "entity_type" => {
+            return crate::vanilla_map::map_vanilla_entity_767_for_target(id_767, target);
+        }
+        "fluid" => lookup_run_i32(FLUID_RUNS_767_TO_777, id_767)?,
+        "menu" => lookup_run_i32(MENU_RUNS_767_TO_777, id_767)?,
+        "mob_effect" => lookup_run_i32(MOB_EFFECT_RUNS_767_TO_777, id_767)?,
+        "particle_type" => lookup_run_i32(PARTICLE_RUNS_767_TO_777, id_767)?,
+        "sound_event" => lookup_run_i32(SOUND_RUNS_767_TO_777, id_767)?,
+        "command_argument_type" => lookup_run_i32(COMMAND_ARG_RUNS_767_TO_777, id_767)?,
+        _ => return None,
+    };
+    Some(runtime_or_target_id(registry, static_777, target))
+}
+
+#[inline]
+pub(crate) fn vanilla_entry_name_for_target(
+    registry: &str,
+    raw_name: &str,
+    target: crate::target::TargetKind,
+) -> Option<i32> {
+    if let Some(rt_id) = runtime_entry_name_to_777(registry, raw_name) {
+        return Some(rt_id);
+    }
+    let static_777 = if registry == "command_argument_type" {
+        let key = normalize_command_arg_key(raw_name)?;
+        if key == "color" || key == "team_color" {
+            16
+        } else {
+            let id_767 = vanilla_command_arg_name_to_767(raw_name)?;
+            if id_767 == 16 {
+                16
+            } else {
+                lookup_run_i32(COMMAND_ARG_RUNS_767_TO_777, id_767)?
+            }
+        }
+    } else {
+        let path = normalize_runtime_entry_path(registry, raw_name)?;
+        static_id_777_for_drift_check(registry, path)?
+    };
+    Some(if target.is_horizon_779() {
+        crate::translate::v779_ids::remap_static_up(registry, static_777)
+    } else {
+        static_777
+    })
 }
 
 fn normalize_runtime_entry_path<'a>(registry: &str, raw_name: &'a str) -> Option<&'a str> {
@@ -6770,16 +6872,21 @@ pub(crate) fn load_sunrise_registries_json_str(json: &str) -> Result<RegistrySyn
         for (path, &runtime_id) in entries {
             if let Some(static_id) = static_id_777_for_drift_check(reg_name, path) {
                 reg_overrides.insert(static_id, runtime_id);
-                if static_id != runtime_id {
+                let expected_static_id = if crate::target::TARGET.is_horizon_779() {
+                    crate::translate::v779_ids::remap_static_up(reg_name, static_id)
+                } else {
+                    static_id
+                };
+                if expected_static_id != runtime_id {
                     report.drifted_entries += 1;
                     if report.drift_samples.len() < 32 {
                         let sample = if path.contains(':') {
                             format!(
-                                "minecraft:{reg_name}/{path}: static={static_id} runtime={runtime_id}"
+                                "minecraft:{reg_name}/{path}: static={expected_static_id} runtime={runtime_id}"
                             )
                         } else {
                             format!(
-                                "minecraft:{reg_name}/minecraft:{path}: static={static_id} runtime={runtime_id}"
+                                "minecraft:{reg_name}/minecraft:{path}: static={expected_static_id} runtime={runtime_id}"
                             )
                         };
                         report.drift_samples.push(sample);
@@ -6801,15 +6908,20 @@ pub(crate) fn load_sunrise_registries_json_str(json: &str) -> Result<RegistrySyn
     let mut item_777_to_767: HashMap<i32, Option<i32>> = HashMap::new();
     if let Some(items) = parsed.get("item") {
         // Every runtime ID present in the snapshot is authoritative and defaults to unmapped
-        // so a 26.3-only item occupying a formerly-vanilla wire ID never falls through to static.
+        // so a newer-only item occupying a formerly-vanilla wire ID never falls through to static.
         for &id_777 in items.values() {
             item_777_to_767.insert(id_777, None);
         }
         // Any static wire ID vacated by a drifted vanilla item must also not fall through.
         for (path, &runtime_id) in items {
             if let Some(static_id) = static_id_777_for_drift_check("item", path) {
-                if static_id != runtime_id {
-                    item_777_to_767.entry(static_id).or_insert(None);
+                let expected_static_id = if crate::target::TARGET.is_horizon_779() {
+                    crate::translate::v779_ids::remap_static_up("item", static_id)
+                } else {
+                    static_id
+                };
+                if expected_static_id != runtime_id {
+                    item_777_to_767.entry(expected_static_id).or_insert(None);
                 }
             }
         }
@@ -6829,8 +6941,15 @@ pub(crate) fn load_sunrise_registries_json_str(json: &str) -> Result<RegistrySyn
         }
         for (path, &runtime_id) in effects {
             if let Some(static_id) = static_id_777_for_drift_check("mob_effect", path) {
-                if static_id != runtime_id {
-                    mob_effect_777_to_767.entry(static_id).or_insert(None);
+                let expected_static_id = if crate::target::TARGET.is_horizon_779() {
+                    crate::translate::v779_ids::remap_static_up("mob_effect", static_id)
+                } else {
+                    static_id
+                };
+                if expected_static_id != runtime_id {
+                    mob_effect_777_to_767
+                        .entry(expected_static_id)
+                        .or_insert(None);
                 }
             }
         }
@@ -7498,11 +7617,19 @@ mod tests {
         }"#;
         let report = crate::api::load_sunrise_registries_json_str(json).expect("valid registries json");
         assert_eq!(report.drifted_entries, 3);
+        let expected_int_static = if crate::target::TARGET.is_horizon_779() {
+            24
+        } else {
+            3
+        };
+        let expected_sample = format!(
+            "command_argument_type/brigadier:integer: static={expected_int_static} runtime=70"
+        );
         assert!(
             report
                 .drift_samples
                 .iter()
-                .any(|s| s.contains("command_argument_type/brigadier:integer: static=3 runtime=70")),
+                .any(|s| s.contains(&expected_sample)),
             "unexpected drift samples: {:?}",
             report.drift_samples
         );
@@ -7517,22 +7644,31 @@ mod tests {
     #[test]
     fn runtime_reverse_lookups_distinguish_unsupported_and_vacated_ids() {
         let _guard = RuntimeRegistriesTestGuard::new();
-        let json = r#"{
-            "minecraft:item": {
-                "entries": {
-                    "minecraft:diamond": { "protocol_id": 2000 },
-                    "minecraft:copper_sword": { "protocol_id": 1012 }
-                }
-            },
-            "minecraft:mob_effect": {
-                "entries": {
-                    "minecraft:poison": { "protocol_id": 50 },
-                    "minecraft:breath_of_the_nautilus": { "protocol_id": 18 }
-                }
-            }
-        }"#;
-        crate::api::load_sunrise_registries_json_str(json).expect("valid registries json");
-        assert_eq!(map_vanilla_item_777_to_767(1012), None); // copper_sword has no 767 counterpart
+        let diamond_static_id = if crate::target::TARGET.is_horizon_779() {
+            1035
+        } else {
+            1012
+        };
+        let json = format!(
+            r#"{{
+            "minecraft:item": {{
+                "entries": {{
+                    "minecraft:diamond": {{ "protocol_id": 2000 }},
+                    "minecraft:copper_sword": {{ "protocol_id": {diamond_static_id} }}
+                }}
+            }},
+            "minecraft:mob_effect": {{
+                "entries": {{
+                    "minecraft:poison": {{ "protocol_id": 50 }},
+                    "minecraft:breath_of_the_nautilus": {{ "protocol_id": 18 }}
+                }}
+            }}
+        }}"#
+        );
+        crate::api::load_sunrise_registries_json_str(&json).expect("valid registries json");
+        let remap = crate::remap::RemapTable::new_for_target(crate::target::TARGET);
+        assert_eq!(map_vanilla_item_777_to_767(diamond_static_id), None); // copper_sword has no 767 counterpart
+        assert_eq!(remap.remap_item_777_to_767(diamond_static_id), None);
         assert_eq!(map_vanilla_item_777_to_767(2000), Some(805)); // diamond moved to 2000
         assert_eq!(map_vanilla_item_777_to_767(1), Some(1)); // unmentioned stone falls back statically
 
@@ -7548,8 +7684,10 @@ mod tests {
             }
         }"#;
         crate::api::load_sunrise_registries_json_str(vacated_json).expect("valid registries json");
-        assert_eq!(map_vanilla_item_777_to_767(1012), None);
+        assert_eq!(map_vanilla_item_777_to_767(diamond_static_id), None);
+        assert_eq!(remap.remap_item_777_to_767(diamond_static_id), None);
         assert_eq!(map_vanilla_item_777_to_767(2001), Some(805));
+        assert_eq!(remap.remap_item_777_to_767(2001), Some(805));
     }
 
     #[test]

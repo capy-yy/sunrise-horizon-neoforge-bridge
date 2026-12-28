@@ -1,0 +1,39 @@
+id = "horizon_neoforge_bridge"
+name = "Horizon NeoForge Bridge"
+version = "0.1.1"
+license = "MIT"
+description = "Shared NeoForge 1.21.1 (21.1.248, protocol 767) <-> Horizon 26.4.1 (protocol 779) protocol bridge and extension API."
+authors = ["horizon-rust-mod-rewrites"]
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.4.1"
+horizon = "050b30414bdb49c022cc73e0bcdee6af25f6ea6a"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"
+
+[[native.mixin]]
+id = "join_server_address"
+target = "horizon_client_lib::multiplayer::Screen::click"
+kind = "HEAD"
+cancellable = true
+helper = "src/mixins/join_server_address.rs"
+bindings = [
+    { name = "screen", ty = "&mut Screen", value = "&mut *self" },
+    { name = "id", ty = "Option<u8>", value = "id" },
+    { name = "x", ty = "f32", value = "x" },
+    { name = "y", ty = "f32", value = "y" },
+    { name = "size", ty = "(f32, f32)", value = "size" },
+    { name = "saves", ty = "&Path", value = "saves" },
+]
+
+[[native.mixin]]
+id = "ping_list_servers"
+target = "horizon_client_lib::multiplayer::Screen::list"
+kind = "RETURN"
+helper = "src/mixins/ping_list_servers.rs"
+bindings = [
+    { name = "screen", ty = "Screen", value = "$value" },
+    { name = "saves", ty = "&Path", value = "saves" },
+]

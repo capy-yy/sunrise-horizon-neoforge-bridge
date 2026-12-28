@@ -36,6 +36,10 @@ pub mod ids_767 {
     pub const STOP_SOUND: i32 = 0x6A;
 }
 
+/// Sentinel packet ID emitted by [`translate_explode_767_to_777_with_player`] on Horizon 779,
+/// mapped to `play::clientbound::ADD_ENTITY_MOTION` (`2`) in `play::remap_play_s2c_id_777_to_779`.
+pub const ADD_ENTITY_MOTION_779_SENTINEL: i32 = -2;
+
 /// Verified Sunrise `26.3` (protocol `777`) clientbound Play packet IDs.
 pub mod ids_777 {
     pub const BLOCK_UPDATE: i32 = 8;
@@ -204,11 +208,23 @@ pub fn translate_stop_sound_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
     Ok(w.data)
 }
 
-/// Translate `ClientboundExplodePacket` (`767` `0x20` -> `777` `36`), appending
-/// `BLOCK_UPDATE` (`8`) air updates for each destroyed block when `block_interaction` is
+/// Translate `ClientboundExplodePacket` (`767` `0x20` -> `777` `36` / `779` `37`), appending
+/// `BLOCK_UPDATE` (`8`/`9`) air updates for each destroyed block when `block_interaction` is
 /// `DESTROY` (`1`) or `DESTROY_WITH_DECAY` (`2`).
+#[cfg(test)]
 pub fn translate_explode_767_to_777(
     payload: &[u8],
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Vec<(i32, Vec<u8>)>> {
+    translate_explode_767_to_777_with_player(payload, 0, remap, registry)
+}
+
+/// Translate `ClientboundExplodePacket` with the local `player_entity_id` (used on Horizon 779
+/// to emit `ADD_ENTITY_MOTION` via [`ADD_ENTITY_MOTION_779_SENTINEL`] when knockback is non-zero).
+pub fn translate_explode_767_to_777_with_player(
+    payload: &[u8],
+    player_entity_id: i32,
     remap: &RemapTable,
     registry: &BridgeRegistry,
 ) -> WireResult<Vec<(i32, Vec<u8>)>> {
@@ -236,7 +252,7 @@ pub fn translate_explode_767_to_777(
     let large_synced = if small_synced {
         particle::translate_particle_options_767_to_777(&mut r, &mut large_w, remap, registry)?
     } else {
-        large_w.varint(particle::poof_particle_id_777());
+        large_w.varint(particle::poof_particle_id_for_target(remap));
         false
     };
 
@@ -261,41 +277,61 @@ pub fn translate_explode_767_to_777(
         &large_w.data
     };
 
+    let has_knockback = kx != 0.0 || ky != 0.0 || kz != 0.0;
     let mut w = Writer::with_capacity(64 + chosen_particle.len() + sound_w.data.len());
     w.f64(x);
     w.f64(y);
     w.f64(z);
     w.f32(radius);
     w.i32(block_count as i32);
-    if kx == 0.0 && ky == 0.0 && kz == 0.0 {
-        w.bool(false);
-    } else {
+    if remap.target.is_horizon_779() {
+        // 26.4.1 omits knockback (moved to ADD_ENTITY_MOTION) and trailing play_sound bool,
+        // and wraps both particle and sound in Option<...>.
         w.bool(true);
-        w.f64(f64::from(kx));
-        w.f64(f64::from(ky));
-        w.f64(f64::from(kz));
+        w.bytes(chosen_particle);
+        w.bool(true);
+        w.bytes(&sound_w.data);
+    } else {
+        if !has_knockback {
+            w.bool(false);
+        } else {
+            w.bool(true);
+            w.f64(f64::from(kx));
+            w.f64(f64::from(ky));
+            w.f64(f64::from(kz));
+        }
+        w.bytes(chosen_particle);
+        w.bytes(&sound_w.data);
     }
-    w.bytes(chosen_particle);
-    w.bytes(&sound_w.data);
     if destroys_blocks {
         // Match `Level.DEFAULT_EXPLOSION_BLOCK_PARTICLES` (`sunrise-sim/src/lan/server_effects.rs`).
         w.varint(2);
-        w.varint(particle::poof_particle_id_777());
+        w.varint(particle::poof_particle_id_for_target(remap));
         w.f32(0.5);
         w.f32(1.0);
         w.varint(1);
-        w.varint(particle::smoke_particle_id_777());
+        w.varint(particle::smoke_particle_id_for_target(remap));
         w.f32(1.0);
         w.f32(1.0);
         w.varint(1);
     } else {
         w.varint(0);
     }
-    w.bool(true); // play_sound
+    if !remap.target.is_horizon_779() {
+        w.bool(true); // play_sound
+    }
 
+    let emit_motion = remap.target.is_horizon_779() && has_knockback && player_entity_id != 0;
     let extra_updates = if destroys_blocks { to_blow.len() } else { 0 };
-    let mut out = Vec::with_capacity(1 + extra_updates);
+    let mut out = Vec::with_capacity(1 + usize::from(emit_motion) + extra_updates);
     out.push((ids_777::EXPLODE, w.data));
+
+    if emit_motion {
+        let mut mw = Writer::with_capacity(16);
+        mw.varint(player_entity_id);
+        mw.lp_vec3([f64::from(kx), f64::from(ky), f64::from(kz)]);
+        out.push((ADD_ENTITY_MOTION_779_SENTINEL, mw.data));
+    }
 
     if destroys_blocks && !to_blow.is_empty() {
         let base_x = x.floor() as i32;
@@ -870,5 +906,52 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 201); // runtime poof
         let _ = (r.f32().unwrap(), r.f32().unwrap(), r.varint().unwrap());
         assert_eq!(r.varint().unwrap(), 202); // runtime smoke
+    }
+
+    #[test]
+    fn explode_horizon_779_omits_knockback_and_emits_add_entity_motion() {
+        let remap = RemapTable::new_for_target(crate::target::TargetKind::Horizon779);
+        let registry = BridgeRegistry::new();
+
+        let mut p = Writer::new();
+        p.f64(10.0);
+        p.f64(65.0);
+        p.f64(-4.0);
+        p.f32(3.0);
+        p.varint(0);
+        p.f32(0.5);
+        p.f32(1.0);
+        p.f32(-0.25);
+        p.varint(BLOCK_INTERACTION_KEEP);
+        p.varint(PARTICLE_767_EXPLOSION);
+        p.varint(PARTICLE_767_EXPLOSION_EMITTER);
+        write_inline_sound(&mut p, DEFAULT_EXPLODE_SOUND, None);
+
+        let packets = translate_explode_767_to_777_with_player(&p.data, 42, &remap, &registry)
+            .unwrap();
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].0, ids_777::EXPLODE);
+        assert_eq!(packets[1].0, ADD_ENTITY_MOTION_779_SENTINEL);
+
+        // Verify 779 Explode: no knockback, Opt<Particle>, Opt<Sound>, block_particles, no play_sound.
+        let mut r = Reader::new(&packets[0].1);
+        assert_eq!(r.f64().unwrap(), 10.0);
+        assert_eq!(r.f64().unwrap(), 65.0);
+        assert_eq!(r.f64().unwrap(), -4.0);
+        assert_eq!(r.f32().unwrap(), 3.0);
+        assert_eq!(r.i32().unwrap(), 0);
+        assert!(r.bool().unwrap()); // Opt<Particle>::Some
+        let _part = r.varint().unwrap();
+        assert!(r.bool().unwrap()); // Opt<Sound>::Some
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.string(MAX_IDENT_LEN).unwrap(), DEFAULT_EXPLODE_SOUND);
+        assert!(!r.bool().unwrap()); // no fixed range
+        assert_eq!(r.varint().unwrap(), 0); // block_particles
+        assert_eq!(r.remaining(), 0);
+
+        // Verify ADD_ENTITY_MOTION payload: entity_id + non-zero LpVec3.
+        let mut mr = Reader::new(&packets[1].1);
+        assert_eq!(mr.varint().unwrap(), 42);
+        assert!(mr.remaining() > 0);
     }
 }

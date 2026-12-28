@@ -1,7 +1,9 @@
 /target
 /.sunrise
+/.horizon
 /examples/*/target
 /examples/*/.sunrise
 *.smod
+*.hmod
 /.codegraph/
 /.codegraph-wsl/
