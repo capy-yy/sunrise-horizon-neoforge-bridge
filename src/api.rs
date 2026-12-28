@@ -612,12 +612,20 @@ pub enum EntityInteractMode {
 /// not visually attach. Map rideable modded vehicles or seats to [`MINECART`] or [`OAK_BOAT`]
 /// instead when passenger rendering is desired.
 pub mod entity_placeholders {
-    /// `minecraft:armor_stand` (`777` ID `5`). Does NOT accept passengers in `SET_PASSENGERS`.
+    /// `minecraft:armor_stand` (`777`/`779` ID `5`). Does NOT accept passengers in `SET_PASSENGERS`.
     pub const ARMOR_STAND: i32 = 5;
-    /// `minecraft:minecart` (`777` ID `86`). Accepts passengers in `SET_PASSENGERS`.
-    pub const MINECART: i32 = 86;
-    /// `minecraft:oak_boat` (`777` ID `90`). Accepts passengers in `SET_PASSENGERS`.
-    pub const OAK_BOAT: i32 = 90;
+    /// `minecraft:minecart` (`777` ID `86`, `779` ID `88`). Accepts passengers in `SET_PASSENGERS`.
+    pub const MINECART: i32 = if crate::target::TARGET.is_horizon_779() {
+        88
+    } else {
+        86
+    };
+    /// `minecraft:oak_boat` (`777` ID `90`, `779` ID `92`). Accepts passengers in `SET_PASSENGERS`.
+    pub const OAK_BOAT: i32 = if crate::target::TARGET.is_horizon_779() {
+        92
+    } else {
+        90
+    };
 }
 
 /// Bundle of optional session lifecycle hooks for a bridged NeoForge connection.
@@ -2243,6 +2251,18 @@ pub fn load_sunrise_registries_json(path: &Path) -> Result<RegistrySyncReport, S
 /// while any session is active.
 pub fn load_sunrise_registries_json_str(json: &str) -> Result<RegistrySyncReport, String> {
     crate::vanilla_registries::load_sunrise_registries_json_str(json)
+}
+
+/// Load a Horizon prepared `registries.json` document from disk, verify against compiled
+/// static tables for the active target, log any drift, and install runtime ID overrides.
+pub fn load_horizon_registries_json(path: &Path) -> Result<RegistrySyncReport, String> {
+    load_sunrise_registries_json(path)
+}
+
+/// Parse a Horizon prepared `registries.json` document from a string, verify against compiled
+/// static tables for the active target, log any drift, and install runtime ID overrides.
+pub fn load_horizon_registries_json_str(json: &str) -> Result<RegistrySyncReport, String> {
+    load_sunrise_registries_json_str(json)
 }
 
 #[cfg(test)]

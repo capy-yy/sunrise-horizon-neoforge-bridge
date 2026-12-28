@@ -3,34 +3,38 @@
 use crate::api::{BridgeRegistry, ChannelProbeContext, SessionInfo};
 use crate::neoforge::{NeoForgeNegotiator, PayloadOutcome};
 use crate::remap::RemapTable;
+use crate::target::TargetKind;
 pub use crate::translate::registry_data::translate_registry_data_767_to_777;
 use crate::translate::{DimensionInfo, ProtocolState, TranslationActions};
 use crate::wire::{read_nbt_value, write_nbt_text, NbtValue, Reader, WireResult, Writer};
 
 /// Channel used by Sunrise 26.3 for configuration-phase payload manifest negotiation.
+#[allow(dead_code)]
 pub const SUNRISE_PAYLOADS_CHANNEL: &str = "sunrise:payloads";
 
 /// Channel used by Sunrise 26.3 for menu-extra revision negotiation (`crates/sunrise-protocol/src/menu_extra.rs`).
+#[allow(dead_code)]
 pub const SUNRISE_MENU_EXTRA_CHANNEL: &str = "sunrise:menu_extra";
 /// Play-phase channel for full-width `i32` blockless menu data updates (`DataSlot`).
+#[allow(dead_code)]
 pub const SUNRISE_MENU_DATA_CHANNEL: &str = "sunrise:menu_data";
 /// Minimum `sunrise:menu_extra` revision supporting `DATA_CHANNEL`.
 pub const SUNRISE_MENU_EXTRA_LIVE_DATA_REVISION: u8 = 2;
-/// Latest supported `sunrise:menu_extra` revision in Sunrise `814d486`.
+/// Latest supported `sunrise:menu_extra` revision in Sunrise `814d486` and Horizon `050b304`.
 pub const SUNRISE_MENU_EXTRA_REVISION: u8 = 3;
 
-/// Global raw transport revision for `sunrise:payloads` (`payload_negotiation::RAW_PROTOCOL`).
+/// Global raw transport revision for `sunrise:payloads` / `horizon:payloads` (`payload_negotiation::RAW_PROTOCOL`).
 const SUNRISE_RAW_PROTOCOL: u8 = 1;
 const SUNRISE_CONTROL_QUERY: u8 = 0;
 const SUNRISE_CONTROL_OFFER: u8 = 1;
 const SUNRISE_MENU_EXTRA_QUERY: u8 = 0;
 const SUNRISE_MENU_EXTRA_ANSWER: u8 = 1;
 
-/// Tracks local mirroring of Sunrise's `sunrise:payloads` Configuration negotiation so
+/// Tracks local mirroring of Sunrise/Horizon's `*:payloads` Configuration negotiation so
 /// upstream `FinishConfiguration` is never delivered before the echoed `Offer`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum SunrisePayloadState {
-    /// Client has not initiated `sunrise:payloads` negotiation (e.g. no declared payloads).
+    /// Client has not initiated `*:payloads` negotiation (e.g. no declared payloads).
     #[default]
     Idle,
     /// Client sent `Control::Query` and we replied with `Control::Query`; waiting for
@@ -61,7 +65,7 @@ pub mod s2c_767 {
     pub const SERVER_LINKS: i32 = 16;
 }
 
-/// Sunrise 26.3 (777) Clientbound Configuration packet IDs (`sunrise-protocol/src/ids.rs`).
+/// Sunrise 26.3 (777) and Horizon 26.4.1 (779) Clientbound Configuration packet IDs.
 pub mod s2c_777 {
     pub const COOKIE_REQUEST: i32 = 0;
     pub const CUSTOM_PAYLOAD: i32 = 1;
@@ -82,7 +86,7 @@ pub mod s2c_777 {
     pub const SERVER_LINKS: i32 = 17;
 }
 
-/// Serverbound Configuration packet IDs (0..=7 match between 767 and 777; 8..=9 are 777-only).
+/// Serverbound Configuration packet IDs (0..=7 match between 767 and 777/779; 8..=9 are 777/779-only).
 #[allow(dead_code)]
 pub mod c2s {
     pub const CLIENT_INFORMATION: i32 = 0;
@@ -98,11 +102,29 @@ pub mod c2s {
 }
 
 /// Translate C->S Configuration packets (`777 -> 767`).
+#[cfg(test)]
 pub fn translate_c2s(
     packet_id: i32,
     payload: &[u8],
     sunrise_payloads: &mut SunrisePayloadState,
     menu_extra_revision: &mut u8,
+) -> WireResult<TranslationActions> {
+    translate_c2s_for_target(
+        packet_id,
+        payload,
+        sunrise_payloads,
+        menu_extra_revision,
+        TargetKind::Sunrise777,
+    )
+}
+
+/// Translate C->S Configuration packets (`777`/`779` -> `767`).
+pub fn translate_c2s_for_target(
+    packet_id: i32,
+    payload: &[u8],
+    sunrise_payloads: &mut SunrisePayloadState,
+    menu_extra_revision: &mut u8,
+    target: TargetKind,
 ) -> WireResult<TranslationActions> {
     match packet_id {
         c2s::CLIENT_INFORMATION => {
@@ -115,10 +137,14 @@ pub fn translate_c2s(
         c2s::CUSTOM_PAYLOAD => {
             let mut r = Reader::new(payload);
             let channel = r.string(32767)?;
-            if channel == SUNRISE_PAYLOADS_CHANNEL {
-                return Ok(handle_c2s_sunrise_payloads(r.rest(), sunrise_payloads));
+            if channel == target.payloads_channel() {
+                return Ok(handle_c2s_sunrise_payloads(
+                    r.rest(),
+                    sunrise_payloads,
+                    target,
+                ));
             }
-            if channel == SUNRISE_MENU_EXTRA_CHANNEL {
+            if channel == target.menu_extra_channel() {
                 let data = r.rest();
                 if data.len() == 2
                     && data[0] == SUNRISE_MENU_EXTRA_ANSWER
@@ -158,19 +184,30 @@ fn encode_s2c_custom_payload(channel: &str, body: &[u8]) -> (i32, Vec<u8>) {
     (s2c_777::CUSTOM_PAYLOAD, w.data)
 }
 
-/// Encode a server-initiated `sunrise:payloads` `Control::Query` (`[0x00, 0x01]`) packet
-/// (`s2c_777::CUSTOM_PAYLOAD`) to prompt Sunrise 26.3 to send its local `Control::Offer`.
+/// Encode a server-initiated `sunrise:payloads` `Control::Query` (`[0x00, 0x01]`) packet.
+#[cfg(test)]
 pub fn encode_sunrise_payloads_query() -> (i32, Vec<u8>) {
+    encode_sunrise_payloads_query_for_target(TargetKind::Sunrise777)
+}
+
+/// Encode a server-initiated `*:payloads` `Control::Query` (`[0x00, 0x01]`) packet for `target`.
+pub fn encode_sunrise_payloads_query_for_target(target: TargetKind) -> (i32, Vec<u8>) {
     encode_s2c_custom_payload(
-        SUNRISE_PAYLOADS_CHANNEL,
+        target.payloads_channel(),
         &[SUNRISE_CONTROL_QUERY, SUNRISE_RAW_PROTOCOL],
     )
 }
 
 /// Encode a server-initiated `sunrise:menu_extra` revision query (`[0x00, 0x03]`).
+#[cfg(test)]
 pub fn encode_menu_extra_query() -> (i32, Vec<u8>) {
+    encode_menu_extra_query_for_target(TargetKind::Sunrise777)
+}
+
+/// Encode a server-initiated `*:menu_extra` revision query (`[0x00, 0x03]`) for `target`.
+pub fn encode_menu_extra_query_for_target(target: TargetKind) -> (i32, Vec<u8>) {
     encode_s2c_custom_payload(
-        SUNRISE_MENU_EXTRA_CHANNEL,
+        target.menu_extra_channel(),
         &[SUNRISE_MENU_EXTRA_QUERY, SUNRISE_MENU_EXTRA_REVISION],
     )
 }
@@ -211,6 +248,7 @@ pub fn translate_server_links_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> 
 fn handle_c2s_sunrise_payloads(
     data: &[u8],
     state: &mut SunrisePayloadState,
+    target: TargetKind,
 ) -> TranslationActions {
     if data == [SUNRISE_CONTROL_QUERY, SUNRISE_RAW_PROTOCOL] {
         if matches!(state, SunrisePayloadState::Idle) {
@@ -219,7 +257,7 @@ fn handle_c2s_sunrise_payloads(
             };
         }
         return TranslationActions {
-            reply_to_sender: vec![encode_s2c_custom_payload(SUNRISE_PAYLOADS_CHANNEL, data)],
+            reply_to_sender: vec![encode_s2c_custom_payload(target.payloads_channel(), data)],
             ..TranslationActions::default()
         };
     }
@@ -229,7 +267,7 @@ fn handle_c2s_sunrise_payloads(
             SunrisePayloadState::AwaitingOffer { pending_finish } => pending_finish,
             SunrisePayloadState::Idle | SunrisePayloadState::Completed => None,
         };
-        let mut replies = vec![encode_s2c_custom_payload(SUNRISE_PAYLOADS_CHANNEL, data)];
+        let mut replies = vec![encode_s2c_custom_payload(target.payloads_channel(), data)];
         if let Some(fin_payload) = pending_finish {
             replies.push((s2c_777::FINISH_CONFIGURATION, fin_payload));
         }
@@ -270,6 +308,7 @@ pub fn translate_client_information_777_to_767(payload: &[u8]) -> WireResult<Vec
 
 /// Translate S->C Configuration packets (`767 -> 777`), driving NeoForge 21.1.248 negotiation
 /// and dispatching custom payloads through [`BridgeRegistry`].
+#[cfg(test)]
 pub fn translate_s2c(
     packet_id: i32,
     payload: &[u8],
@@ -278,6 +317,31 @@ pub fn translate_s2c(
     negotiator: &mut NeoForgeNegotiator,
     remap: &mut RemapTable,
     sunrise_payloads: &mut SunrisePayloadState,
+) -> WireResult<TranslationActions> {
+    translate_s2c_for_target(
+        packet_id,
+        payload,
+        session,
+        registry,
+        negotiator,
+        remap,
+        sunrise_payloads,
+        TargetKind::Sunrise777,
+    )
+}
+
+/// Translate S->C Configuration packets (`767` -> `777`/`779`), driving NeoForge 21.1.248
+/// negotiation and dispatching custom payloads through [`BridgeRegistry`].
+#[allow(clippy::too_many_arguments)]
+pub fn translate_s2c_for_target(
+    packet_id: i32,
+    payload: &[u8],
+    session: &SessionInfo,
+    registry: &BridgeRegistry,
+    negotiator: &mut NeoForgeNegotiator,
+    remap: &mut RemapTable,
+    sunrise_payloads: &mut SunrisePayloadState,
+    target: TargetKind,
 ) -> WireResult<TranslationActions> {
     match packet_id {
         s2c_767::COOKIE_REQUEST => Ok(TranslationActions::forward_one(
@@ -303,7 +367,7 @@ pub fn translate_s2c(
                 PayloadOutcome::ReassembledPacket(raw) => {
                     let mut inner = Reader::new(&raw);
                     let inner_id = inner.varint()?;
-                    translate_s2c(
+                    translate_s2c_for_target(
                         inner_id,
                         inner.rest(),
                         session,
@@ -311,6 +375,7 @@ pub fn translate_s2c(
                         negotiator,
                         remap,
                         sunrise_payloads,
+                        target,
                     )
                 }
                 PayloadOutcome::Disconnect {
@@ -405,10 +470,14 @@ pub fn translate_s2c(
             s2c_777::STORE_COOKIE,
             payload.to_vec(),
         )),
-        s2c_767::TRANSFER => Ok(TranslationActions::forward_one(
-            s2c_777::TRANSFER,
-            payload.to_vec(),
-        )),
+        s2c_767::TRANSFER => {
+            let mut out = payload.to_vec();
+            if target.is_horizon_779() {
+                // 26.4.1 appends `properties: Vec<(String, String)>` (`VarInt(0)` empty map).
+                out.push(0x00);
+            }
+            Ok(TranslationActions::forward_one(s2c_777::TRANSFER, out))
+        }
         s2c_767::UPDATE_ENABLED_FEATURES => Ok(TranslationActions::forward_one(
             s2c_777::UPDATE_ENABLED_FEATURES,
             payload.to_vec(),
@@ -1184,5 +1253,66 @@ mod tests {
             .unwrap();
         assert!(act.forward.is_empty());
         assert_eq!(ctx.menu_extra_revision, 2);
+    }
+
+    #[test]
+    fn horizon_779_uses_horizon_channels_and_appends_transfer_properties() {
+        use crate::translate::{ConnectionTranslator, UpstreamTarget};
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::with_extra_channels_for_target(
+            UpstreamTarget {
+                host: "127.0.0.1".into(),
+                port: 25565,
+            },
+            Vec::new(),
+            TargetKind::Horizon779,
+        );
+        ctx.set_state(ProtocolState::Configuration);
+
+        let (_, q_bytes) = encode_sunrise_payloads_query_for_target(TargetKind::Horizon779);
+        assert_eq!(
+            Reader::new(&q_bytes).string(64).unwrap(),
+            "horizon:payloads"
+        );
+        let (_, mq_bytes) = encode_menu_extra_query_for_target(TargetKind::Horizon779);
+        assert_eq!(
+            Reader::new(&mq_bytes).string(64).unwrap(),
+            "horizon:menu_extra"
+        );
+
+        let mut offer = Writer::new();
+        offer.string("horizon:payloads");
+        offer.bytes(&[SUNRISE_CONTROL_OFFER, SUNRISE_RAW_PROTOCOL, 0x00]);
+        let offer_act = ctx
+            .translate_c2s(c2s::CUSTOM_PAYLOAD, &offer.data, &reg)
+            .unwrap();
+        assert!(offer_act.forward.is_empty());
+        assert_eq!(offer_act.reply_to_sender.len(), 1);
+        assert_eq!(
+            Reader::new(&offer_act.reply_to_sender[0].1)
+                .string(64)
+                .unwrap(),
+            "horizon:payloads"
+        );
+
+        let mut menu_ans = Writer::new();
+        menu_ans.string("horizon:menu_extra");
+        menu_ans.bytes(&[SUNRISE_MENU_EXTRA_ANSWER, 3]);
+        let ans_act = ctx
+            .translate_c2s(c2s::CUSTOM_PAYLOAD, &menu_ans.data, &reg)
+            .unwrap();
+        assert!(ans_act.forward.is_empty());
+        assert_eq!(ctx.menu_extra_revision, 3);
+
+        let mut transfer = Writer::new();
+        transfer.string("play.example.org");
+        transfer.varint(25565);
+        let t_act = ctx
+            .translate_s2c(s2c_767::TRANSFER, &transfer.data, &reg)
+            .unwrap();
+        assert_eq!(t_act.forward[0].0, s2c_777::TRANSFER);
+        let mut expected = transfer.data.clone();
+        expected.push(0x00);
+        assert_eq!(t_act.forward[0].1, expected);
     }
 }

@@ -16,12 +16,14 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::api::{BlockMapContext, BridgeRegistry, EntityMapContext, MappedItem, SessionInfo};
 use crate::diag;
+use crate::target::TargetKind;
+use crate::translate::v779_ids;
 pub use crate::vanilla_map::{
     VANILLA_1_21_1_MAX_BLOCK_STATE_ID, VANILLA_1_21_1_MAX_ENTITY_ID, VANILLA_1_21_1_MAX_ITEM_ID,
 };
 use crate::vanilla_map::{
-    map_vanilla_block_state_767_to_777, map_vanilla_entity_767_to_777,
-    map_vanilla_item_767_to_777,
+    map_vanilla_block_state_767_to_777, map_vanilla_entity_767_for_target,
+    map_vanilla_item_767_for_target,
 };
 use crate::vanilla_registries;
 
@@ -43,7 +45,7 @@ struct ModdedBlockStates {
     count: u32,
 }
 
-/// Detailed result of remapping a `767` item ID to `777`.
+/// Detailed result of remapping a `767` item ID to `777`/`779`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemRemapOutcome {
     pub item_id_777: i32,
@@ -53,7 +55,7 @@ pub struct ItemRemapOutcome {
     pub is_mapped: bool,
 }
 
-/// Detailed result of remapping a `767` entity type ID to `777`.
+/// Detailed result of remapping a `767` entity type ID to `777`/`779`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntityRemapOutcome {
     pub id_777: i32,
@@ -65,6 +67,8 @@ pub struct EntityRemapOutcome {
 /// and Configuration `RegistryData` packets.
 #[derive(Debug, Default, Clone)]
 pub struct RemapTable {
+    /// Target client protocol (`Sunrise777` or `Horizon779`).
+    pub target: TargetKind,
     /// Block *registry* IDs (`minecraft:block`, e.g. `0..~1,060` vanilla, `1,061+` modded).
     /// Never queried with block *state* IDs.
     block_registry_ids: HashMap<u32, String>,
@@ -109,13 +113,22 @@ pub struct RemapTable {
 }
 
 impl RemapTable {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
     }
 
+    pub fn new_for_target(target: TargetKind) -> Self {
+        Self {
+            target,
+            ..Self::default()
+        }
+    }
+
     /// Clear every recorded frozen-registry and synced-registry entry (e.g. on `START_CONFIGURATION`).
     pub fn clear(&mut self) {
-        *self = Self::default();
+        let target = self.target;
+        *self = Self::new_for_target(target);
     }
 
     /// Record a `minecraft:block` registry numeric ID -> `"namespace:path"` mapping from
@@ -379,16 +392,16 @@ impl RemapTable {
         (offset < block.count).then_some((block.resource_id.as_str(), offset, block.count))
     }
 
-    /// Resolve a NeoForge 767 block state ID to a Sunrise 777 block state ID.
+    /// Resolve a NeoForge 767 block state ID to a Sunrise 777 or Horizon 779 block state ID.
     ///
     /// Returns `0` (`minecraft:air`) with a deduplicated diagnostic warning when no mapper claims
-    /// a modded or unmapped block state, preventing raw `767` IDs from leaking onto the `777` wire.
+    /// a modded or unmapped block state, preventing raw `767` IDs from leaking onto the wire.
     pub fn remap_block_state(&self, state_id: u32, registry: &BridgeRegistry) -> u32 {
         if let Some(&default_767) = self.shifted_vanilla_block_states.get(&state_id) {
-            return map_vanilla_block_state_767_to_777(default_767).unwrap_or(0);
+            return remap_vanilla_block_state_for_target(default_767, self.target);
         }
         if state_id <= VANILLA_1_21_1_MAX_BLOCK_STATE_ID {
-            return map_vanilla_block_state_767_to_777(state_id).unwrap_or(0);
+            return remap_vanilla_block_state_for_target(state_id, self.target);
         }
         if let Some((res_id, offset, count)) = self.modded_block_of_state(state_id) {
             if !is_vanilla_id(res_id) {
@@ -451,14 +464,17 @@ impl RemapTable {
         0
     }
 
-    /// Resolve a NeoForge 767 `minecraft:block` registry ID to a Sunrise 777 block registry ID.
+    /// Resolve a NeoForge 767 `minecraft:block` registry ID to a Sunrise 777 or Horizon 779 block registry ID.
     ///
     /// Returns `None` for unclaimed modded or unknown `minecraft:` entries instead of leaking
     /// raw `767` IDs or aliasing unrelated vanilla blocks.
     pub fn remap_block_registry_opt(&self, block_id: u32, registry: &BridgeRegistry) -> Option<u32> {
         if let Some(res_id) = self.block_registry_ids.get(&block_id) {
             if is_vanilla_id(res_id) {
-                if let Some(mapped) = vanilla_registries::vanilla_block_name_to_777(res_id) {
+                if let Some(mapped) =
+                    vanilla_registries::vanilla_entry_name_for_target("block", res_id, self.target)
+                        .and_then(|id| u32::try_from(id).ok())
+                {
                     return Some(mapped);
                 }
             }
@@ -471,24 +487,31 @@ impl RemapTable {
             };
             return registry.map_block_with_context(&ctx);
         }
-        vanilla_registries::map_vanilla_block_767_to_777(block_id)
+        vanilla_registries::static_map_vanilla_registry_767_for_target(
+            "block",
+            i32::try_from(block_id).ok()?,
+            self.target,
+        )
+        .and_then(|id| u32::try_from(id).ok())
     }
 
-    /// Resolve a NeoForge 767 `minecraft:block` registry ID to a Sunrise 777 block registry ID.
+    /// Resolve a NeoForge 767 `minecraft:block` registry ID to a Sunrise 777 or Horizon 779 block registry ID.
     #[allow(dead_code)]
     pub fn remap_block_registry(&self, block_id: u32, registry: &BridgeRegistry) -> Option<u32> {
         self.remap_block_registry_opt(block_id, registry)
     }
 
-    /// Resolve a NeoForge 767 item ID to a Sunrise 777 item ID with full metadata.
+    /// Resolve a NeoForge 767 item ID to a Sunrise 777 or Horizon 779 item ID with full metadata.
     ///
     /// Unknown `minecraft:`-namespaced entries route through item mappers instead of aliasing
     /// unrelated vanilla entries by numeric ID; unclaimed modded items return `0` (`minecraft:air`)
-    /// with `is_mapped = false` so raw `767` IDs never leak onto the `777` wire.
+    /// with `is_mapped = false` so raw `767` IDs never leak onto the wire.
     pub fn remap_item_detailed(&self, item_id: i32, registry: &BridgeRegistry) -> ItemRemapOutcome {
         if let Some(res_id) = self.item_ids.get(&item_id) {
             if is_vanilla_id(res_id) {
-                if let Some(mapped) = vanilla_registries::vanilla_item_name_to_777(res_id) {
+                if let Some(mapped) =
+                    vanilla_registries::vanilla_entry_name_for_target("item", res_id, self.target)
+                {
                     return ItemRemapOutcome {
                         item_id_777: mapped,
                         resource_id: Some(res_id.clone()),
@@ -516,7 +539,7 @@ impl RemapTable {
             };
         }
         if (0..=VANILLA_1_21_1_MAX_ITEM_ID).contains(&item_id) {
-            if let Some(mapped) = map_vanilla_item_767_to_777(item_id) {
+            if let Some(mapped) = map_vanilla_item_767_for_target(item_id, self.target) {
                 return ItemRemapOutcome {
                     item_id_777: mapped,
                     resource_id: vanilla_registries::vanilla_item_767_name(item_id)
@@ -548,7 +571,7 @@ impl RemapTable {
         }
     }
 
-    /// Resolve a NeoForge 767 item ID to a Sunrise 777 item ID.
+    /// Resolve a NeoForge 767 item ID to a Sunrise 777 or Horizon 779 item ID.
     pub fn remap_item(&self, item_id: i32, registry: &BridgeRegistry) -> i32 {
         self.remap_item_detailed(item_id, registry).item_id_777
     }
@@ -583,10 +606,19 @@ impl RemapTable {
         None
     }
 
-    /// Resolve a Sunrise 777 item ID back to its NeoForge 767 item ID, accounting for shifted
-    /// vanilla IDs when `item_ids` is populated. Returns `None` for unmappable `26.3`-only IDs.
-    pub fn remap_item_777_to_767(&self, item_777: i32) -> Option<i32> {
-        let default_767 = vanilla_registries::map_vanilla_item_777_to_767(item_777)?;
+    /// Resolve a Sunrise 777 or Horizon 779 item ID back to its NeoForge 767 item ID, accounting
+    /// for shifted vanilla IDs when `item_ids` is populated. Returns `None` for unmappable IDs.
+    pub fn remap_item_777_to_767(&self, item_wire: i32) -> Option<i32> {
+        let default_767 = if let Some(rt) = vanilla_registries::runtime_item_777_to_767(item_wire) {
+            rt?
+        } else {
+            let item_777 = if self.target.is_horizon_779() {
+                v779_ids::item_down(item_wire)?
+            } else {
+                item_wire
+            };
+            vanilla_registries::static_map_vanilla_item_777_to_767(item_777)?
+        };
         if !self.item_ids.is_empty() {
             if let Some(expected_name) = vanilla_registries::vanilla_item_767_name(default_767) {
                 if self
@@ -616,7 +648,11 @@ impl RemapTable {
     ) -> EntityRemapOutcome {
         if let Some(res_id) = self.entity_ids.get(&entity_type_id) {
             if is_vanilla_id(res_id) {
-                if let Some(mapped) = vanilla_registries::vanilla_entity_name_to_777(res_id) {
+                if let Some(mapped) = vanilla_registries::vanilla_entry_name_for_target(
+                    "entity_type",
+                    res_id,
+                    self.target,
+                ) {
                     return EntityRemapOutcome {
                         id_777: mapped,
                         is_placeholder: false,
@@ -644,7 +680,7 @@ impl RemapTable {
             };
         }
         if (0..=VANILLA_1_21_1_MAX_ENTITY_ID).contains(&entity_type_id) {
-            if let Some(mapped) = map_vanilla_entity_767_to_777(entity_type_id) {
+            if let Some(mapped) = map_vanilla_entity_767_for_target(entity_type_id, self.target) {
                 return EntityRemapOutcome {
                     id_777: mapped,
                     is_placeholder: false,
@@ -675,7 +711,7 @@ impl RemapTable {
         }
     }
 
-    /// Resolve a NeoForge 767 entity type ID to a Sunrise 777 entity type ID.
+    /// Resolve a NeoForge 767 entity type ID to a Sunrise 777 or Horizon 779 entity type ID.
     #[cfg(test)]
     pub fn remap_entity(&self, entity_type_id: i32, registry: &BridgeRegistry) -> i32 {
         self.remap_entity_with_context(entity_type_id, None, None, registry)
@@ -690,46 +726,63 @@ impl RemapTable {
         vanilla_registries::vanilla_entity_767_name(entity_type_id).map(str::to_owned)
     }
 
-    /// Resolve a NeoForge 767 fluid ID to a Sunrise 777 fluid ID (`None` for non-vanilla/unknown).
+    /// Resolve a NeoForge 767 fluid ID to a Sunrise 777 or Horizon 779 fluid ID (`None` for non-vanilla/unknown).
     pub fn remap_fluid(&self, fluid_id: i32) -> Option<i32> {
-        remap_vanilla_registry_entry(
-            &self.fluid_ids,
-            fluid_id,
-            vanilla_registries::vanilla_fluid_name_to_777,
-            vanilla_registries::map_vanilla_fluid_767_to_777,
-        )
+        remap_vanilla_registry_entry_for_target(&self.fluid_ids, "fluid", fluid_id, self.target)
     }
 
-    /// Resolve a NeoForge 767 mob effect ID to a Sunrise 777 mob effect ID (`None` for non-vanilla/unknown).
+    /// Resolve a NeoForge 767 mob effect ID to a Sunrise 777 or Horizon 779 mob effect ID (`None` for non-vanilla/unknown).
     pub fn remap_mob_effect(&self, effect_id: i32) -> Option<i32> {
-        remap_vanilla_registry_entry(
+        remap_vanilla_registry_entry_for_target(
             &self.mob_effect_ids,
+            "mob_effect",
             effect_id,
-            vanilla_registries::vanilla_mob_effect_name_to_777,
-            vanilla_registries::map_vanilla_mob_effect_767_to_777,
+            self.target,
         )
     }
 
-    /// Resolve a Sunrise 777 mob effect ID back to its NeoForge 767 mob effect ID, accounting
-    /// for shifted vanilla IDs when `mob_effect_ids` is populated.
-    pub fn remap_mob_effect_777_to_767(&self, effect_777: i32) -> i32 {
-        let Some(default_767) = vanilla_registries::map_vanilla_mob_effect_777_to_767(effect_777)
-        else {
-            return effect_777;
-        };
+    /// Resolve a Sunrise 777 or Horizon 779 mob effect ID back to its NeoForge 767 mob effect ID,
+    /// accounting for shifted vanilla IDs when `mob_effect_ids` is populated.
+    pub fn remap_mob_effect_777_to_767(&self, effect_wire: i32) -> i32 {
+        let default_767 =
+            if let Some(rt) = vanilla_registries::runtime_mob_effect_777_to_767(effect_wire) {
+                match rt {
+                    Some(id) => id,
+                    None => return effect_wire,
+                }
+            } else {
+                let effect_777 = if self.target.is_horizon_779() {
+                    match v779_ids::mob_effect_down(effect_wire) {
+                        Some(id) => id,
+                        None => return effect_wire,
+                    }
+                } else {
+                    effect_wire
+                };
+                match vanilla_registries::static_map_vanilla_mob_effect_777_to_767(effect_777) {
+                    Some(id) => id,
+                    None => return effect_wire,
+                }
+            };
         if !self.mob_effect_ids.is_empty() {
             if let Some(res_id) = self.mob_effect_ids.get(&default_767) {
                 if is_vanilla_id(res_id)
-                    && vanilla_registries::vanilla_mob_effect_name_to_777(res_id)
-                        == Some(effect_777)
+                    && vanilla_registries::vanilla_entry_name_for_target(
+                        "mob_effect",
+                        res_id,
+                        self.target,
+                    ) == Some(effect_wire)
                 {
                     return default_767;
                 }
             }
             for (&id_767, res_id) in &self.mob_effect_ids {
                 if is_vanilla_id(res_id)
-                    && vanilla_registries::vanilla_mob_effect_name_to_777(res_id)
-                        == Some(effect_777)
+                    && vanilla_registries::vanilla_entry_name_for_target(
+                        "mob_effect",
+                        res_id,
+                        self.target,
+                    ) == Some(effect_wire)
                 {
                     return id_767;
                 }
@@ -748,23 +801,37 @@ impl RemapTable {
         )
     }
 
-    /// Resolve a NeoForge 767 menu type ID to a Sunrise 777 menu type ID (`None` for non-vanilla/unknown).
+    /// Resolve a NeoForge 767 menu type ID to a Sunrise 777 or Horizon 779 menu type ID (`None` for non-vanilla/unknown).
     pub fn remap_menu(&self, menu_id: i32) -> Option<i32> {
-        remap_vanilla_registry_entry(
-            &self.menu_ids,
-            menu_id,
-            vanilla_registries::vanilla_menu_name_to_777,
-            vanilla_registries::map_vanilla_menu_767_to_777,
+        remap_vanilla_registry_entry_for_target(&self.menu_ids, "menu", menu_id, self.target)
+    }
+
+    /// Resolve a NeoForge 767 particle type ID to a Sunrise 777 or Horizon 779 particle type ID (`None` for non-vanilla/unknown).
+    pub fn remap_particle(&self, particle_id: i32) -> Option<i32> {
+        remap_vanilla_registry_entry_for_target(
+            &self.particle_ids,
+            "particle_type",
+            particle_id,
+            self.target,
         )
     }
 
-    /// Resolve a NeoForge 767 particle type ID to a Sunrise 777 particle type ID (`None` for non-vanilla/unknown).
-    pub fn remap_particle(&self, particle_id: i32) -> Option<i32> {
-        remap_vanilla_registry_entry(
-            &self.particle_ids,
-            particle_id,
-            vanilla_registries::vanilla_particle_name_to_777,
-            vanilla_registries::map_vanilla_particle_767_to_777,
+    /// Resolve a vanilla sound event name in this table's target (`777` or `779`) ID space.
+    pub fn target_sound_name(&self, name: &str) -> Option<i32> {
+        vanilla_registries::vanilla_entry_name_for_target("sound_event", name, self.target)
+    }
+
+    /// Resolve a vanilla particle type name in this table's target (`777` or `779`) ID space.
+    pub fn target_particle_name(&self, name: &str) -> Option<i32> {
+        vanilla_registries::vanilla_entry_name_for_target("particle_type", name, self.target)
+    }
+
+    /// Resolve a vanilla command argument type name in this table's target (`777` or `779`) ID space.
+    pub fn target_command_arg_name(&self, name: &str) -> Option<i32> {
+        vanilla_registries::vanilla_entry_name_for_target(
+            "command_argument_type",
+            name,
+            self.target,
         )
     }
 
@@ -788,15 +855,14 @@ impl RemapTable {
         vanilla_registries::vanilla_particle_name_767(particle_id).map(str::to_owned)
     }
 
-    /// Resolve a NeoForge 767 sound event ID to a Sunrise 777 sound event ID.
+    /// Resolve a NeoForge 767 sound event ID to a Sunrise 777 or Horizon 779 sound event ID.
     pub fn remap_sound(&self, sound_id: i32) -> Option<i32> {
-        if let Some(res_id) = self.sound_ids.get(&sound_id) {
-            if !is_vanilla_id(res_id) {
-                return None;
-            }
-            return vanilla_registries::vanilla_sound_name_to_777(res_id);
-        }
-        vanilla_registries::map_vanilla_sound_767_to_777(sound_id)
+        remap_vanilla_registry_entry_for_target(
+            &self.sound_ids,
+            "sound_event",
+            sound_id,
+            self.target,
+        )
     }
 
     /// Resolve the resource name of a NeoForge 767 sound event ID, preferring the frozen registry.
@@ -880,16 +946,28 @@ impl RemapTable {
         (0..=53).contains(&arg_id).then_some(arg_id)
     }
 
-    /// Resolve a NeoForge 767 `minecraft:command_argument_type` ID to its Sunrise 777 ID
+    /// Resolve a NeoForge 767 `minecraft:command_argument_type` ID to its Sunrise 777 or Horizon 779 ID
     /// (explicitly mapping `minecraft:color` -> `minecraft:team_color`).
     pub fn remap_command_arg(&self, arg_id: i32) -> Option<i32> {
         if let Some(res_id) = self.command_argument_type_ids.get(&arg_id) {
-            return vanilla_registries::vanilla_command_arg_name_to_777(res_id);
+            return vanilla_registries::vanilla_entry_name_for_target(
+                "command_argument_type",
+                res_id,
+                self.target,
+            );
         }
         if arg_id == 16 {
-            return vanilla_registries::vanilla_command_arg_name_to_777("minecraft:team_color");
+            return vanilla_registries::vanilla_entry_name_for_target(
+                "command_argument_type",
+                "minecraft:team_color",
+                self.target,
+            );
         }
-        vanilla_registries::map_vanilla_command_arg_767_to_777(arg_id)
+        vanilla_registries::static_map_vanilla_registry_767_for_target(
+            "command_argument_type",
+            arg_id,
+            self.target,
+        )
     }
 
     /// Resolve the resource name of a wire `767` `minecraft:command_argument_type` ID.
@@ -1136,6 +1214,32 @@ fn remap_recorded_builtin_entry(
         return vanilla_registries::runtime_entry_name_to_777(registry_name, res_id).or(Some(id));
     }
     Some(id)
+}
+
+fn remap_vanilla_block_state_for_target(state_767: u32, target: TargetKind) -> u32 {
+    let Some(state_777) = map_vanilla_block_state_767_to_777(state_767) else {
+        return 0;
+    };
+    if target.is_horizon_779() {
+        v779_ids::block_state_up(state_777)
+    } else {
+        state_777
+    }
+}
+
+fn remap_vanilla_registry_entry_for_target(
+    table: &HashMap<i32, String>,
+    registry_name: &str,
+    id: i32,
+    target: TargetKind,
+) -> Option<i32> {
+    if let Some(res_id) = table.get(&id) {
+        if !is_vanilla_id(res_id) {
+            return None;
+        }
+        return vanilla_registries::vanilla_entry_name_for_target(registry_name, res_id, target);
+    }
+    vanilla_registries::static_map_vanilla_registry_767_for_target(registry_name, id, target)
 }
 
 fn remap_vanilla_registry_entry(
@@ -1576,5 +1680,63 @@ mod tests {
         let unknown_vanilla = table.remap_item_detailed(501, &reg);
         assert!(!unknown_vanilla.is_mapped);
         assert_eq!(unknown_vanilla.item_id_777, 0);
+    }
+
+    #[test]
+    fn remaps_horizon_779_tables_without_double_remapping_addons() {
+        let mut table = RemapTable::new_for_target(TargetKind::Horizon779);
+        table.record_block_state(30_000, "mymod:alloy".into());
+        table.record_item(2_000, "mymod:wrench".into());
+        table.record_entity(200, "mymod:seat".into());
+        table.record_particle(64, "minecraft:item_snowball".into());
+        table.record_command_argument_type(5, "brigadier:string".into());
+        table.record_fluid(1, "minecraft:flowing_water".into());
+        table.record_fluid(2, "minecraft:water".into());
+        table.record_fluid(3, "minecraft:flowing_lava".into());
+        table.record_fluid(4, "minecraft:lava".into());
+
+        let mut reg = BridgeRegistry::new();
+        reg.register_block_mapper("mymod".to_string(), Arc::new(|id| (id == "mymod:alloy").then_some(8633)));
+        reg.register_item_mapper("mymod".to_string(), Arc::new(|id| (id == "mymod:wrench").then_some(1012)));
+        reg.register_entity_mapper("mymod".to_string(), Arc::new(|id| (id == "mymod:seat").then_some(88)));
+
+        // Vanilla block state 8633 (777) maps to 9045 (779); addon output 8633 is NOT double-remapped.
+        assert_eq!(table.remap_block_state(30_000, &reg), 8633);
+        let vanilla_767_for_jukebox = (0..=VANILLA_1_21_1_MAX_BLOCK_STATE_ID)
+            .find(|&s| map_vanilla_block_state_767_to_777(s) == Some(8633))
+            .expect("jukebox 767 state");
+        assert_eq!(table.remap_block_state(vanilla_767_for_jukebox, &reg), 9045);
+
+        // Addon item/entity outputs stay exact target-native IDs.
+        assert_eq!(table.remap_item(2_000, &reg), 1012);
+        assert_eq!(table.remap_entity(200, &reg), 88);
+
+        // Vanilla entity/item/fluid/particle/command_arg/menu/mob_effect mappings for 779.
+        let minecart_767 = (0..=VANILLA_1_21_1_MAX_ENTITY_ID)
+            .find(|&id| vanilla_registries::vanilla_entity_767_name(id) == Some("minecraft:minecart"))
+            .unwrap();
+        assert_eq!(table.remap_entity(minecart_767, &reg), 88);
+        assert_eq!(table.remap_fluid(1), Some(1));
+        assert_eq!(table.remap_fluid(2), Some(1));
+        assert_eq!(table.remap_fluid(3), Some(2));
+        assert_eq!(table.remap_fluid(4), Some(2));
+        assert_eq!(table.remap_particle(64), Some(69)); // dropped item_snowball -> poof
+        assert_eq!(table.remap_command_arg(5), Some(62)); // brigadier:string
+        assert_eq!(table.target_command_arg_name("brigadier:string"), Some(62));
+
+        // Round-trip item and mob effect reverse lookups in Horizon 779 space.
+        let diamond_767 = (0..=VANILLA_1_21_1_MAX_ITEM_ID)
+            .find(|&id| vanilla_registries::vanilla_item_767_name(id) == Some("minecraft:diamond"))
+            .unwrap();
+        let diamond_779 = table.remap_item(diamond_767, &reg);
+        assert_eq!(table.remap_item_777_to_767(diamond_779), Some(diamond_767));
+        let eff_779 = table.remap_mob_effect(9).unwrap(); // regeneration
+        assert_eq!(table.remap_mob_effect_777_to_767(eff_779), 9);
+
+        // Menu 8 (777) -> 9 (779).
+        let menu_767 = (0..100)
+            .find(|&id| vanilla_registries::map_vanilla_menu_767_to_777(id) == Some(8))
+            .unwrap();
+        assert_eq!(table.remap_menu(menu_767), Some(9));
     }
 }

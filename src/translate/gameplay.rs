@@ -25,7 +25,6 @@ use crate::api::BridgeRegistry;
 use crate::diag;
 use crate::remap::RemapTable;
 use crate::translate::{containers, item, text};
-use crate::vanilla_registries;
 use crate::wire::{Reader, WireError, WireResult, Writer};
 
 /// Verified MC `1.21.1` (protocol `767`) Play packet IDs from `generated/reports/packets.json`.
@@ -778,8 +777,9 @@ pub fn translate_commands_767_to_777(
                         let mut pw = Writer::with_capacity(1);
                         pw.varint(0); // brigadier:string SINGLE_WORD
                         parser_777 = Some(
-                            vanilla_registries::vanilla_command_arg_name_to_777("brigadier:string")
-                                .unwrap_or(5),
+                            remap
+                                .target_command_arg_name("brigadier:string")
+                                .unwrap_or(if remap.target.is_horizon_779() { 62 } else { 5 }),
                         );
                         parser_props = pw.data;
                     } else {
@@ -1124,7 +1124,7 @@ fn translate_item_cost_767_to_777(
     w.varint(count);
     w.varint(added.len() as i32);
     for (id, data) in added {
-        w.varint(id);
+        w.varint(item::wire_component_id_up(id, remap.target));
         w.bytes(&data);
     }
     Ok(synced)

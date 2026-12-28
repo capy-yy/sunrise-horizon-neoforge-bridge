@@ -1,4 +1,4 @@
-name: Build .smod
+name: Build .smod & .hmod
 
 on:
   push:
@@ -82,4 +82,106 @@ jobs:
         with:
           name: sunrise_neoforge_bridge-smod
           path: target/sunrise-mod/sunrise_neoforge_bridge.smod
+          if-no-files-found: error
+
+  build-hmod:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read Horizon commit pin
+        id: horizon-rev
+        run: |
+          HORIZON_REV=$(grep -E '^horizon[[:space:]]*=' horizon/horizon-mod.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "rev=$HORIZON_REV" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux system libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev libasound2-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+
+      - name: Restore cargo-horizon-mod cache
+        id: cache-horizon-tool
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-horizon-mod
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-horizon-mod-${{ steps.horizon-rev.outputs.rev }}-${{ hashFiles('rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-horizon-mod-${{ steps.horizon-rev.outputs.rev }}-
+
+      - name: Install cargo-horizon-mod
+        run: |
+          if ! command -v cargo-horizon-mod >/dev/null 2>&1; then
+            cargo install --locked --git https://github.com/horizon-rust/horizon --rev "${{ steps.horizon-rev.outputs.rev }}" cargo-horizon-mod
+          fi
+
+      - name: Save cargo-horizon-mod cache
+        if: steps.cache-horizon-tool.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-horizon-mod
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-horizon-mod-${{ steps.horizon-rev.outputs.rev }}-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Cache Horizon SDK and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/horizon-stage/.horizon
+            target/horizon-stage/target
+            ~/.cache/horizon-mod
+          key: ${{ runner.os }}-hmod-build-${{ hashFiles('rust-toolchain.toml', 'horizon/horizon-mod.toml', 'horizon/Cargo.toml', 'horizon/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-hmod-build-
+
+      - name: Stage Horizon package
+        run: python3 scripts/stage_horizon.py --out target/horizon-stage
+
+      - name: Check Horizon mod package
+        working-directory: target/horizon-stage
+        run: cargo horizon-mod check
+
+      - name: Run Horizon unit tests
+        working-directory: target/horizon-stage
+        run: cargo test
+
+      - name: Build horizon_neoforge_bridge.hmod
+        working-directory: target/horizon-stage
+        run: |
+          rm -f target/horizon-mod/horizon_neoforge_bridge.hmod
+          set +e
+          OUT=$(cargo horizon-mod build 2>&1)
+          STATUS=$?
+          set -e
+          printf '%s\n' "$OUT"
+          if [ "$STATUS" -ne 0 ]; then
+            if printf '%s\n' "$OUT" | grep -Fq 'not yet supported by direct `cargo horizon-mod build`' \
+               && [ -f target/horizon-mod/horizon_neoforge_bridge.hmod ]; then
+              echo "Packed horizon_neoforge_bridge.hmod (direct [[native.mixin]] compilation is handled by horizon-launcher native-build)."
+            else
+              exit "$STATUS"
+            fi
+          fi
+
+      - name: Validate built .hmod archive
+        working-directory: target/horizon-stage
+        run: cargo horizon-mod check target/horizon-mod/horizon_neoforge_bridge.hmod
+
+      - name: Upload .hmod artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon_neoforge_bridge-hmod
+          path: target/horizon-stage/target/horizon-mod/horizon_neoforge_bridge.hmod
           if-no-files-found: error

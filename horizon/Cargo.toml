@@ -1,0 +1,10 @@
+[package]
+name = "mod-horizon_neoforge_bridge"
+version = "0.1.1"
+edition = "2024"
+license = "MIT"
+description = "Shared NeoForge 1.21.1 (21.1.248, protocol 767) <-> Horizon 26.4.1 (protocol 779) protocol bridge and extension API library mod."
+
+[dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+miniz_oxide = "0.8"

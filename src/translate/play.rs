@@ -6,10 +6,10 @@ use crate::api::{BridgeRegistry, EntityInteractMode, PayloadAction, PayloadReply
 use crate::diag;
 use crate::neoforge::{PayloadOutcome, CHANNEL_NEOFORGE_SPLIT};
 use crate::remap::RemapTable;
+use crate::target::TargetKind;
 use crate::translate::configuration::{
     translate_client_information_777_to_767, translate_resource_pack_push_767_to_777,
-    translate_server_links_767_to_777, SUNRISE_MENU_DATA_CHANNEL,
-    SUNRISE_MENU_EXTRA_LIVE_DATA_REVISION,
+    translate_server_links_767_to_777, SUNRISE_MENU_EXTRA_LIVE_DATA_REVISION,
 };
 use crate::translate::{
     audio_fx, block_entities, containers, entity_data, gameplay, hud, particle, players, tags,
@@ -438,7 +438,7 @@ pub fn translate_c2s(
             payload.to_vec(),
         )),
         c2s_777::PLAYER_ACTION => {
-            match translate_player_action_777_to_767(payload)? {
+            match translate_player_action_777_to_767_for_target(payload, ctx.target)? {
                 Some(out) => Ok(TranslationActions::forward_one(c2s_767::PLAYER_ACTION, out)),
                 None => Ok(TranslationActions::drop_packet()),
             }
@@ -649,12 +649,25 @@ fn strip_trailing_last_seen_checksum(payload: &[u8]) -> WireResult<Vec<u8>> {
     Ok(payload[..payload.len() - 1].to_vec())
 }
 
-/// Remap Sunrise 777 `ServerboundPlayerActionPacket` action ordinals to MC 1.21.1 (767):
-/// 777 inserted `1 = CHANGE_DESTROY_DIRECTION` and appended `8 = STAB`, shifting `2..=7`
-/// (`ABORT`, `STOP`, `DROP_ALL`, `DROP_ITEM`, `RELEASE_USE`, `SWAP_OFFHAND`) by +1.
-fn translate_player_action_777_to_767(payload: &[u8]) -> WireResult<Option<Vec<u8>>> {
+/// Remap Sunrise 777 or Horizon 779 `ServerboundPlayerActionPacket` action ordinals to MC 1.21.1 (767):
+/// - Horizon 26.4.1 (779) inserted `7 = CANCEL_USE_ITEM` (dropped; `> 7` shifts down by 1).
+/// - Sunrise 26.3 (777) inserted `1 = CHANGE_DESTROY_DIRECTION` and appended `8 = STAB`, shifting
+///   `2..=7` (`ABORT`, `STOP`, `DROP_ALL`, `DROP_ITEM`, `RELEASE_USE`, `SWAP_OFFHAND`) by +1.
+fn translate_player_action_777_to_767_for_target(
+    payload: &[u8],
+    target: TargetKind,
+) -> WireResult<Option<Vec<u8>>> {
     let mut r = Reader::new(payload);
-    let action_777 = r.varint()?;
+    let raw_action = r.varint()?;
+    let action_777 = if target.is_horizon_779() {
+        match raw_action {
+            7 => return Ok(None),
+            n if n > 7 => n - 1,
+            n => n,
+        }
+    } else {
+        raw_action
+    };
     let action_767 = match action_777 {
         0 => 0,
         2..=7 => action_777 - 1,
@@ -664,6 +677,17 @@ fn translate_player_action_777_to_767(payload: &[u8]) -> WireResult<Option<Vec<u
     w.varint(action_767);
     w.bytes(r.rest());
     Ok(Some(w.data))
+}
+
+/// Map a Sunrise `777` clientbound Play packet ID (or [`audio_fx::ADD_ENTITY_MOTION_779_SENTINEL`])
+/// to its Horizon `26.4.1` (`779`) clientbound Play packet ID.
+#[inline]
+pub(crate) const fn remap_play_s2c_id_777_to_779(id: i32) -> i32 {
+    match id {
+        audio_fx::ADD_ENTITY_MOTION_779_SENTINEL => 2,
+        n if n >= 2 => n + 1,
+        n => n,
+    }
 }
 
 /// Remap Sunrise 777 `ServerboundPlayerCommandPacket` action ordinals to MC 1.21.1 (767):
@@ -714,9 +738,24 @@ fn translate_move_flags_to_bool(payload: &[u8], prefix_bytes: usize) -> WireResu
     Ok(w.data)
 }
 
-/// Translate S->C Play packets (`767 -> 777`), routing custom Play payloads and modded
+/// Translate S->C Play packets (`767` -> `777`/`779`), routing custom Play payloads and modded
 /// block/item/entity IDs through [`BridgeRegistry`].
 pub fn translate_s2c(
+    ctx: &mut ConnectionTranslator,
+    packet_id: i32,
+    payload: &[u8],
+    registry: &BridgeRegistry,
+) -> WireResult<TranslationActions> {
+    let mut actions = translate_s2c_777(ctx, packet_id, payload, registry)?;
+    if ctx.target.is_horizon_779() {
+        for (id, _) in &mut actions.forward {
+            *id = remap_play_s2c_id_777_to_779(*id);
+        }
+    }
+    Ok(actions)
+}
+
+fn translate_s2c_777(
     ctx: &mut ConnectionTranslator,
     packet_id: i32,
     payload: &[u8],
@@ -811,7 +850,7 @@ fn translate_s2c_unfiltered(
         )),
         s2c_767::LOGIN => {
             let (out, dim, entity_id, info) =
-                translate_login_767_to_777(payload, &ctx.dimension_types)?;
+                translate_login_767_for_target(payload, &ctx.dimension_types, ctx.target)?;
             ctx.reset_dimension_state();
             ctx.c2s_play_remap = None;
             ctx.player_entity_id = entity_id;
@@ -822,7 +861,8 @@ fn translate_s2c_unfiltered(
             Ok(TranslationActions::forward_one(s2c_777::LOGIN, out))
         }
         s2c_767::RESPAWN => {
-            let (out, dim, info) = translate_respawn_767_to_777(payload, &ctx.dimension_types)?;
+            let (out, dim, info) =
+                translate_respawn_767_for_target(payload, &ctx.dimension_types, ctx.target)?;
             ctx.current_dimension = dim;
             ctx.section_count = (info.height / 16).max(1) as usize;
             ctx.reset_dimension_state();
@@ -964,7 +1004,11 @@ fn translate_s2c_unfiltered(
                     handle_neoforge_advanced_open_screen(data, ctx, registry)
                 }
                 "neoforge:advanced_container_set_data" => {
-                    handle_neoforge_advanced_container_set_data(data, ctx.menu_extra_revision)
+                    handle_neoforge_advanced_container_set_data(
+                        data,
+                        ctx.menu_extra_revision,
+                        ctx.target,
+                    )
                 }
                 "neoforge:advanced_add_entity" => {
                     let _ = decode_neoforge_advanced_add_entity(data);
@@ -1492,7 +1536,12 @@ fn translate_s2c_unfiltered(
             ))
         }
         audio_fx::ids_767::EXPLODE => {
-            let packets = audio_fx::translate_explode_767_to_777(payload, &ctx.remap, registry)?;
+            let packets = audio_fx::translate_explode_767_to_777_with_player(
+                payload,
+                ctx.player_entity_id,
+                &ctx.remap,
+                registry,
+            )?;
             Ok(TranslationActions {
                 forward: packets,
                 ..TranslationActions::default()
@@ -1706,11 +1755,12 @@ fn handle_neoforge_advanced_open_screen(
 }
 
 /// Bridge `neoforge:advanced_container_set_data` (`container_id: u8, data_id: i16, value: VarInt`)
-/// to Sunrise `sunrise:menu_data` (`DataSlot`) when out of `i16` range and the client negotiated
-/// `menu_extra_revision >= 2`; otherwise emit `CONTAINER_SET_DATA` clamped to `i16`.
+/// to Sunrise `sunrise:menu_data` / Horizon `horizon:menu_data` (`DataSlot`) when out of `i16` range
+/// and the client negotiated `menu_extra_revision >= 2`; otherwise emit `CONTAINER_SET_DATA` clamped to `i16`.
 fn handle_neoforge_advanced_container_set_data(
     data: &[u8],
     menu_extra_revision: u8,
+    target: TargetKind,
 ) -> WireResult<TranslationActions> {
     let mut r = Reader::new(data);
     let container_id = r.u8()?;
@@ -1722,8 +1772,9 @@ fn handle_neoforge_advanced_container_set_data(
         body.varint(i32::from(container_id));
         body.u16(data_id as u16);
         body.i32(value);
-        let mut w = Writer::with_capacity(SUNRISE_MENU_DATA_CHANNEL.len() + body.data.len() + 4);
-        w.string(SUNRISE_MENU_DATA_CHANNEL);
+        let channel = target.menu_data_channel();
+        let mut w = Writer::with_capacity(channel.len() + body.data.len() + 4);
+        w.string(channel);
         w.bytes(&body.data);
         return Ok(TranslationActions::forward_one(
             s2c_777::CUSTOM_PAYLOAD,
@@ -1846,6 +1897,7 @@ fn translate_spawn_info(
     r: &mut Reader<'_>,
     w: &mut Writer,
     dimension_types: &[(String, DimensionInfo)],
+    target: TargetKind,
 ) -> WireResult<(String, DimensionInfo)> {
     let dim_type = r.varint()?;
     let dimension = r.string(256)?;
@@ -1859,8 +1911,10 @@ fn translate_spawn_info(
 
     w.varint(dim_type);
     w.string(&dimension);
-    w.i64(seed);
-    // Sunrise 777 encodes `game_type` as VarInt and `previous_game_type` as OptVarInt
+    if !target.is_horizon_779() {
+        w.i64(seed);
+    }
+    // Sunrise 777 and Horizon 779 encode `game_type` as VarInt and `previous_game_type` as OptVarInt
     // (0 = None, otherwise value + 1), whereas 767 uses u8 and i8 (-1 = None).
     w.varint(i32::from(game_type));
     if prev_game_type < 0 {
@@ -1868,7 +1922,9 @@ fn translate_spawn_info(
     } else {
         w.varint(i32::from(prev_game_type) + 1);
     }
-    w.bool(is_debug);
+    if !target.is_horizon_779() {
+        w.bool(is_debug);
+    }
     w.bool(is_flat);
     w.bool(has_death);
     if has_death {
@@ -1879,15 +1935,25 @@ fn translate_spawn_info(
     }
     let portal_cooldown = r.varint()?;
     w.varint(portal_cooldown);
-    // Sunrise 777 appends `sea_level: VarInt` (absent in 767).
+    // Sunrise 777 and Horizon 779 append `sea_level: VarInt` (absent in 767).
     w.varint(info.sea_level);
     Ok((dimension, info))
 }
 
 /// Translate `Login` (JoinGame) from 767 to 777.
+#[cfg(test)]
 pub fn translate_login_767_to_777(
     payload: &[u8],
     dimension_types: &[(String, DimensionInfo)],
+) -> WireResult<(Vec<u8>, String, i32, DimensionInfo)> {
+    translate_login_767_for_target(payload, dimension_types, TargetKind::Sunrise777)
+}
+
+/// Translate `Login` (JoinGame) from 767 to `777` or `779`.
+pub fn translate_login_767_for_target(
+    payload: &[u8],
+    dimension_types: &[(String, DimensionInfo)],
+    target: TargetKind,
 ) -> WireResult<(Vec<u8>, String, i32, DimensionInfo)> {
     let mut r = Reader::new(payload);
     let mut w = Writer::with_capacity(payload.len() + 8);
@@ -1907,21 +1973,31 @@ pub fn translate_login_767_to_777(
     w.bool(r.bool()?); // show_death_screen
     w.bool(r.bool()?); // do_limited_crafting
 
-    let (dimension, dim_info) = translate_spawn_info(&mut r, &mut w, dimension_types)?;
-    // Sunrise 777 `Login` includes `online_mode: bool` right before `enforces_secure_chat`.
+    let (dimension, dim_info) = translate_spawn_info(&mut r, &mut w, dimension_types, target)?;
+    // Sunrise 777 and Horizon 779 `Login` include `online_mode: bool` right before `enforces_secure_chat`.
     w.bool(false);
     w.bool(r.bool()?); // enforces_secure_chat
     Ok((w.data, dimension, entity_id, dim_info))
 }
 
 /// Translate `Respawn` from 767 to 777.
+#[cfg(test)]
 pub fn translate_respawn_767_to_777(
     payload: &[u8],
     dimension_types: &[(String, DimensionInfo)],
 ) -> WireResult<(Vec<u8>, String, DimensionInfo)> {
+    translate_respawn_767_for_target(payload, dimension_types, TargetKind::Sunrise777)
+}
+
+/// Translate `Respawn` from 767 to `777` or `779`.
+pub fn translate_respawn_767_for_target(
+    payload: &[u8],
+    dimension_types: &[(String, DimensionInfo)],
+    target: TargetKind,
+) -> WireResult<(Vec<u8>, String, DimensionInfo)> {
     let mut r = Reader::new(payload);
     let mut w = Writer::with_capacity(payload.len() + 8);
-    let (dimension, dim_info) = translate_spawn_info(&mut r, &mut w, dimension_types)?;
+    let (dimension, dim_info) = translate_spawn_info(&mut r, &mut w, dimension_types, target)?;
     w.u8(r.u8()?); // data_to_keep
     Ok((w.data, dimension, dim_info))
 }
@@ -2117,9 +2193,117 @@ fn translate_chunk_sections(
         w.i16(non_empty_blocks);
         w.i16(fluids_count);
         w.bytes(&block_buf.data);
-        translate_paletted_767_to_777(&mut r, &mut w, 64, 1, 3, biome_global_bits, None)?;
+        if remap.target.is_horizon_779() {
+            translate_biomes_767_to_779(&mut r, &mut w)?;
+        } else {
+            translate_paletted_767_to_777(&mut r, &mut w, 64, 1, 3, biome_global_bits, None)?;
+        }
     }
     Ok(w.data)
+}
+
+/// Write a `64`-entry quart-cell biome container in Horizon `26.4.1` (`779`)
+/// `Strategy::BlockBiomes` format (`4096` entries, indirect bits `1..=8`, no long count).
+fn write_block_biomes_779(w: &mut Writer, bits: u8, palette: &[i32], quart_idx: &[u32; 64]) {
+    let bits_usize = bits as usize;
+    let per = 64 / bits_usize;
+    let mask = (1u64 << bits_usize) - 1;
+    w.u8(bits);
+    w.varint(palette.len() as i32);
+    for &entry in palette {
+        w.varint(entry);
+    }
+    let mut out_longs = vec![0u64; 4096usize.div_ceil(per)];
+    for by in 0..16usize {
+        for bz in 0..16usize {
+            for bx in 0..16usize {
+                let q_idx = ((by >> 2) << 4) | ((bz >> 2) << 2) | (bx >> 2);
+                let val = u64::from(quart_idx[q_idx]) & mask;
+                let b_idx = (by << 8) | (bz << 4) | bx;
+                out_longs[b_idx / per] |= val << ((b_idx % per) * bits_usize);
+            }
+        }
+    }
+    for long in out_longs {
+        w.i64(long as i64);
+    }
+}
+
+/// Expand a `767` `Strategy::Biomes` container (`4^3` quart cells, prefixed long array) into
+/// Horizon `26.4.1` (`779`) `Strategy::BlockBiomes` (`16^3` per-block entries, no long count).
+fn translate_biomes_767_to_779(r: &mut Reader<'_>, w: &mut Writer) -> WireResult<()> {
+    let bits = r.u8()?;
+    if bits == 0 {
+        let single_val = r.varint()?;
+        let data_len = r.count(4096)?;
+        if data_len > 0 {
+            let _ = r.fixed_longs(data_len)?;
+        }
+        w.u8(0);
+        w.varint(single_val);
+        return Ok(());
+    }
+
+    if bits <= 3 {
+        let palette_len = r.count(65536)?;
+        let mut palette = Vec::with_capacity(palette_len);
+        for _ in 0..palette_len {
+            palette.push(r.varint()?);
+        }
+        let data_len = r.count(65536)?;
+        let longs = r.fixed_longs(data_len)?;
+        let src_bits = bits as usize;
+        let per = 64 / src_bits;
+        let mask = (1u64 << src_bits) - 1;
+        let mut quart_idx = [0u32; 64];
+        for (i, slot) in quart_idx.iter_mut().enumerate() {
+            let long_idx = i / per;
+            let bit_offset = (i % per) * src_bits;
+            *slot = ((longs.get(long_idx).copied().unwrap_or(0) as u64) >> bit_offset & mask) as u32;
+        }
+        write_block_biomes_779(w, bits, &palette, &quart_idx);
+        return Ok(());
+    }
+
+    if bits > 64 {
+        return Err(WireError::LimitExceeded("biome paletted container bits > 64"));
+    }
+    let data_len = r.count(65536)?;
+    let longs = r.fixed_longs(data_len)?;
+    let src_bits = bits as usize;
+    let per = 64 / src_bits;
+    let mask = if src_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << src_bits) - 1
+    };
+
+    // A section has at most 64 quart cells, so deduplicating always fits in 1..=6 indirect bits.
+    let mut palette: Vec<i32> = Vec::with_capacity(8);
+    let mut quart_idx = [0u32; 64];
+    for (i, slot) in quart_idx.iter_mut().enumerate() {
+        let long_idx = i / per;
+        let bit_offset = (i % per) * src_bits;
+        let raw_id =
+            (((longs.get(long_idx).copied().unwrap_or(0) as u64) >> bit_offset) & mask) as i32;
+        let idx = if let Some(existing) = palette.iter().position(|&v| v == raw_id) {
+            existing
+        } else {
+            let next = palette.len();
+            palette.push(raw_id);
+            next
+        };
+        *slot = idx as u32;
+    }
+
+    if palette.len() <= 1 {
+        w.u8(0);
+        w.varint(palette.first().copied().unwrap_or(0));
+    } else {
+        let out_bits = palette.len().next_power_of_two().trailing_zeros().max(1) as u8;
+        write_block_biomes_779(w, out_bits, &palette, &quart_idx);
+    }
+    Ok(())
 }
 
 fn translate_paletted_767_to_777(
@@ -2140,18 +2324,22 @@ fn translate_paletted_767_to_777(
             _ => single_val,
         };
         w.varint(mapped);
-        // 767 has an explicit data-array length (0) after single-valued palette; 777 omits it.
+        // 767 has an explicit data-array length (0) after single-valued palette; 777/779 omit it.
         let data_len = r.count(4096)?;
         if data_len > 0 {
             let _ = r.fixed_longs(data_len)?;
         }
-        let fluids_count = if block_remapper.is_some()
-            && mapped >= 0
-            && crate::vanilla_registries::is_fluid_bearing_block_state_777(mapped as u32)
-        {
-            entries as i16
-        } else {
-            0
+        let fluids_count = match block_remapper {
+            Some((remap, _))
+                if mapped >= 0
+                    && crate::vanilla_registries::is_fluid_bearing_block_state(
+                        mapped as u32,
+                        remap.target,
+                    ) =>
+            {
+                entries as i16
+            }
+            _ => 0,
         };
         return Ok(fluids_count);
     }
@@ -2171,11 +2359,12 @@ fn translate_paletted_767_to_777(
                 Some((remap, reg)) if id >= 0 => remap.remap_block_state(id as u32, reg) as i32,
                 _ => id,
             };
-            if block_remapper.is_some() {
+            if let Some((remap, _)) = block_remapper {
                 palette_is_fluid.push(
                     mapped >= 0
-                        && crate::vanilla_registries::is_fluid_bearing_block_state_777(
+                        && crate::vanilla_registries::is_fluid_bearing_block_state(
                             mapped as u32,
+                            remap.target,
                         ),
                 );
             }
@@ -2208,7 +2397,7 @@ fn translate_paletted_767_to_777(
             }
         }
 
-        // 777 omits the VarInt length prefix on paletted data arrays (length is computed from bits).
+        // 777/779 omit the VarInt length prefix on paletted data arrays (length is computed from bits).
         for i in 0..expected_longs {
             w.i64(*longs.get(i).unwrap_or(&0));
         }
@@ -2223,8 +2412,8 @@ fn translate_paletted_767_to_777(
     let data_len = r.count(65536)?;
     let longs = r.fixed_longs(data_len)?;
 
-    // For block sections, Sunrise 777 uses `global_bits` (16) and modded block state IDs must
-    // be remapped into Sunrise's vanilla range. For biome sections, the synced biome registry
+    // For block sections, Sunrise 777 / Horizon 779 use `global_bits` (16) and modded block state IDs must
+    // be remapped into the target's vanilla range. For biome sections, the synced biome registry
     // matches `RegistryData`, so `dst_bits` uses `global_bits.max(bits)` to avoid undersizing.
     let dst_bits = if block_remapper.is_some() {
         global_bits.max(max_indirect + 1)
@@ -2272,7 +2461,7 @@ fn translate_paletted_767_to_777(
         let mapped_val = match block_remapper {
             Some((remap, reg)) => {
                 let mapped = remap.remap_block_state(raw_val as u32, reg);
-                if crate::vanilla_registries::is_fluid_bearing_block_state_777(mapped) {
+                if crate::vanilla_registries::is_fluid_bearing_block_state(mapped, remap.target) {
                     fluids_count += 1;
                 }
                 u64::from(mapped)
@@ -6721,5 +6910,167 @@ mod tests {
         assert!(act.forward.is_empty());
         assert!(!ctx.entities.contains_key(&500));
         assert!(diag::count("unmapped_entity", "mymod:ghost") >= 1);
+    }
+
+    #[test]
+    fn horizon_779_play_ids_spawn_biomes_action_menu_data_and_reconfig() {
+        assert_eq!(remap_play_s2c_id_777_to_779(0), 0);
+        assert_eq!(remap_play_s2c_id_777_to_779(1), 1);
+        assert_eq!(
+            remap_play_s2c_id_777_to_779(audio_fx::ADD_ENTITY_MOTION_779_SENTINEL),
+            2
+        );
+        assert_eq!(remap_play_s2c_id_777_to_779(2), 3);
+        assert_eq!(remap_play_s2c_id_777_to_779(s2c_777::LOGIN), 51);
+        assert_eq!(remap_play_s2c_id_777_to_779(s2c_777::RESPAWN), 85);
+        assert_eq!(
+            remap_play_s2c_id_777_to_779(s2c_777::START_CONFIGURATION),
+            121
+        );
+
+        let reg = BridgeRegistry::new();
+        let mut ctx = ConnectionTranslator::with_extra_channels_for_target(
+            UpstreamTarget::parse("127.0.0.1").unwrap(),
+            Vec::new(),
+            TargetKind::Horizon779,
+        );
+        ctx.set_state(ProtocolState::Play);
+        ctx.menu_extra_revision = 3;
+
+        // LOGIN omits hashed_seed & is_debug on Horizon 779.
+        let mut lw = Writer::new();
+        lw.i32(42);
+        lw.bool(false);
+        lw.varint(1);
+        lw.string("minecraft:overworld");
+        lw.varint(20);
+        lw.varint(10);
+        lw.varint(10);
+        lw.bool(false);
+        lw.bool(true);
+        lw.bool(false);
+        lw.varint(0);
+        lw.string("minecraft:overworld");
+        lw.i64(0x1122_3344_5566_7788); // seed (omitted)
+        lw.u8(0);
+        lw.i8(-1);
+        lw.bool(true); // is_debug (omitted)
+        lw.bool(false); // is_flat
+        lw.bool(false); // has_death
+        lw.varint(0); // portal_cooldown
+        lw.bool(false); // enforces_secure_chat
+        let login_act = ctx.translate_s2c(s2c_767::LOGIN, &lw.data, &reg).unwrap();
+        assert_eq!(login_act.forward[0].0, 51);
+        let mut lr = Reader::new(&login_act.forward[0].1);
+        assert_eq!(lr.i32().unwrap(), 42);
+        assert!(!lr.bool().unwrap());
+        assert_eq!(lr.varint().unwrap(), 1);
+        assert_eq!(lr.string(64).unwrap(), "minecraft:overworld");
+        assert_eq!(lr.varint().unwrap(), 20);
+        assert_eq!(lr.varint().unwrap(), 10);
+        assert_eq!(lr.varint().unwrap(), 10);
+        assert!(!lr.bool().unwrap());
+        assert!(lr.bool().unwrap());
+        assert!(!lr.bool().unwrap());
+        assert_eq!(lr.varint().unwrap(), 0); // dim_type
+        assert_eq!(lr.string(64).unwrap(), "minecraft:overworld");
+        assert_eq!(lr.varint().unwrap(), 0); // game_type (no seed before it!)
+        assert_eq!(lr.varint().unwrap(), 0); // prev_game_type = None
+        assert!(!lr.bool().unwrap()); // is_flat (no is_debug before it!)
+        assert!(!lr.bool().unwrap()); // has_death
+        assert_eq!(lr.varint().unwrap(), 0); // portal_cooldown
+        assert_eq!(lr.varint().unwrap(), 63); // sea_level
+        assert!(!lr.bool().unwrap()); // online_mode
+        assert!(!lr.bool().unwrap()); // enforces_secure_chat
+        assert_eq!(lr.remaining(), 0);
+
+        // Biome expansion: indirect 1-bit palette (64 quarts -> 4096 blocks).
+        let mut b_in = Writer::new();
+        b_in.u8(1); // 1-bit indirect
+        b_in.varint(2);
+        b_in.varint(5); // palette[0]
+        b_in.varint(9); // palette[1]
+        b_in.varint(1); // 1 long for 64 1-bit entries
+        b_in.i64(1i64); // only quart cell (0,0,0) has palette idx 1
+        let mut b_out = Writer::new();
+        translate_biomes_767_to_779(&mut Reader::new(&b_in.data), &mut b_out).unwrap();
+        let mut br = Reader::new(&b_out.data);
+        assert_eq!(br.u8().unwrap(), 1);
+        assert_eq!(br.varint().unwrap(), 2);
+        assert_eq!(br.varint().unwrap(), 5);
+        assert_eq!(br.varint().unwrap(), 9);
+        let longs = br.fixed_longs(4096 / 64).unwrap();
+        assert_eq!(br.remaining(), 0);
+        // Check (bx=0..4, bz=0..4, by=0..4) == 1 and bx=4 == 0.
+        assert_eq!((longs[0] as u64) & 0x0F, 0x0F);
+        assert_eq!(((longs[0] as u64) >> 4) & 1, 0);
+
+        // Biome expansion: direct 6-bit palette deduplicates to valid indirect BlockBiomes.
+        let mut bd_in = Writer::new();
+        bd_in.u8(6); // direct (>3)
+        let mut packed = vec![0u64; 64usize.div_ceil(64 / 6)];
+        for i in 0..64usize {
+            let val = if i % 2 == 0 { 10u64 } else { 20u64 };
+            packed[i / 10] |= val << ((i % 10) * 6);
+        }
+        bd_in.varint(packed.len() as i32);
+        for l in packed {
+            bd_in.i64(l as i64);
+        }
+        let mut bd_out = Writer::new();
+        translate_biomes_767_to_779(&mut Reader::new(&bd_in.data), &mut bd_out).unwrap();
+        let mut bdr = Reader::new(&bd_out.data);
+        assert_eq!(bdr.u8().unwrap(), 1); // 2 unique biomes -> 1 bit indirect
+        assert_eq!(bdr.varint().unwrap(), 2);
+        assert_eq!(bdr.varint().unwrap(), 10);
+        assert_eq!(bdr.varint().unwrap(), 20);
+        assert_eq!(bdr.remaining(), (4096 / 64) * 8);
+
+        // PLAYER_ACTION: 7 (CANCEL_USE_ITEM) dropped; 8 (SWAP_OFFHAND in 779 -> 7 -> 6 in 767).
+        let mut cancel_use = Writer::new();
+        cancel_use.varint(7);
+        assert!(ctx
+            .translate_c2s(c2s_777::PLAYER_ACTION, &cancel_use.data, &reg)
+            .unwrap()
+            .forward
+            .is_empty());
+        let mut swap = Writer::new();
+        swap.varint(8);
+        swap.i64(0);
+        swap.u8(0);
+        swap.varint(1);
+        let swap_act = ctx
+            .translate_c2s(c2s_777::PLAYER_ACTION, &swap.data, &reg)
+            .unwrap();
+        assert_eq!(Reader::new(&swap_act.forward[0].1).varint().unwrap(), 6);
+
+        // advanced_container_set_data uses horizon:menu_data on Horizon 779.
+        let mut md = Writer::new();
+        md.u8(1);
+        md.i16(2);
+        md.varint(100_000);
+        let md_act =
+            handle_neoforge_advanced_container_set_data(&md.data, 3, TargetKind::Horizon779)
+                .unwrap();
+        assert_eq!(
+            Reader::new(&md_act.forward[0].1).string(64).unwrap(),
+            "horizon:menu_data"
+        );
+
+        // START_CONFIGURATION emits 121 + horizon:* queries (ID 1) and preserves remap.target.
+        let reconfig = ctx
+            .translate_s2c(s2c_767::START_CONFIGURATION, &[], &reg)
+            .unwrap();
+        assert_eq!(reconfig.forward[0].0, 121);
+        assert_eq!(reconfig.forward[1].0, 1);
+        assert_eq!(
+            Reader::new(&reconfig.forward[1].1).string(64).unwrap(),
+            "horizon:payloads"
+        );
+        assert_eq!(
+            Reader::new(&reconfig.forward[2].1).string(64).unwrap(),
+            "horizon:menu_extra"
+        );
+        assert_eq!(ctx.remap.target, TargetKind::Horizon779);
     }
 }
