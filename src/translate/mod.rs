@@ -427,6 +427,7 @@ impl ConnectionTranslator {
                 packet_id,
                 payload,
                 &mut self.session,
+                registry,
                 self.target,
                 &mut self.pending_client_compression,
             )?,
