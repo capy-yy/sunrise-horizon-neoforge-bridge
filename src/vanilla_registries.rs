@@ -2255,6 +2255,16 @@ pub fn vanilla_entity_767_name(entity_id: i32) -> Option<&'static str> {
     lookup_name_767(ENTITY_NAMES_767, entity_id)
 }
 
+/// Return the canonical `1.21.1` (`767`) entity type ID for a vanilla `minecraft:...` entity name.
+#[allow(dead_code)]
+pub fn vanilla_entity_name_to_767(name: &str) -> Option<i32> {
+    let path = strip_minecraft_prefix(name)?;
+    ENTITY_NAMES_767
+        .iter()
+        .position(|full| full.strip_prefix("minecraft:") == Some(path))
+        .map(|i| i as i32)
+}
+
 /// Return whether `entity_type_767` is a subclass of `AgeableMob` in Minecraft `1.21.1` (`767`).
 ///
 /// Cross-verified against Sunrise `26.3` `classes_generated.rs`, excluding the five entities

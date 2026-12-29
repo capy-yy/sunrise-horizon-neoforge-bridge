@@ -829,6 +829,67 @@ fn translate_patch_767_to_777(
     Ok((added_out, removed_out, synced))
 }
 
+/// Built-in wire skippers for common modded `1.21.1` data components with standard vanilla
+/// `StreamCodec` payloads, so they are cleanly stripped without truncating subsequent item slots.
+///
+/// Addon decoders registered via [`BridgeRegistry::decode_data_component`] always take precedence.
+fn skip_builtin_modded_data_component(name: &str, rest: &[u8]) -> Option<usize> {
+    let mut sub = Reader::new(rest);
+    match name {
+        // Create 6.0.x (`AllDataComponents`): `ByteBufCodecs.VAR_INT` / `idMapper(BLOCK_STATE_REGISTRY)`
+        "create:banktank_air" | "create:shaper_block_used" => {
+            let _ = sub.varint().ok()?;
+        }
+        // Create 6.0.x: `ByteBufCodecs.INT` (4-byte big-endian i32)
+        "create:schematic_hash"
+        | "create:chromatic_compound_collecting_light"
+        | "create:clipboard_previously_opened_page" => {
+            let _ = sub.i32().ok()?;
+        }
+        // Create 6.0.x: `ByteBufCodecs.BOOL` (1-byte bool)
+        "create:inferred_from_recipe"
+        | "create:shaper_swap"
+        | "create:filter_items_respect_nbt"
+        | "create:filter_items_blacklist"
+        | "create:track_extend_curve"
+        | "create:track_targeting_item_selected_direction"
+        | "create:schematic_deployed"
+        | "create:symmetry_wand_enable"
+        | "create:symmetry_wand_simulate" => {
+            let _ = sub.bool().ok()?;
+        }
+        // Create 6.0.x: `ByteBufCodecs.STRING_UTF8`
+        "create:schematic_owner"
+        | "create:schematic_file"
+        | "create:shopping_list_address"
+        | "create:package_address" => {
+            let _ = sub.string(32767).ok()?;
+        }
+        // Create 6.0.x: `BlockPos.STREAM_CODEC` (8-byte packed i64)
+        "create:belt_first_shaft"
+        | "create:shaper_brush_params"
+        | "create:track_targeting_item_selected_pos"
+        | "create:schematic_anchor" => {
+            let _ = sub.i64().ok()?;
+        }
+        // Create 6.0.x: `UUIDUtil.STREAM_CODEC` (16-byte UUID)
+        "create:toolbox_uuid" => {
+            let _ = sub.uuid().ok()?;
+        }
+        // Create 6.0.x: `ByteBufCodecs.COMPOUND_TAG` (network NBT compound)
+        "create:shaper_block_data"
+        | "create:minecart_contraption_data"
+        | "create:train_schedule"
+        | "create:clipboard_copied_values" => {
+            let _ = read_nbt_raw(&mut sub).ok()?;
+        }
+        // Create 6.0.x: `StreamCodec.unit(Unit.INSTANCE)` (0 bytes)
+        "create:sand_paper_jei" | "create:clipboard_read_only" => {}
+        _ => return None,
+    }
+    Some(rest.len() - sub.remaining())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn translate_added_component_767_to_777(
     wire_comp_id: i32,
@@ -850,6 +911,12 @@ fn translate_added_component_767_to_777(
                 for (id_777, bytes) in decoded.translated {
                     upsert_component(added_out, id_777, bytes);
                 }
+                return Ok(true);
+            }
+        }
+        if let Some(consumed) = skip_builtin_modded_data_component(&name, r.rest()) {
+            if consumed <= r.remaining() {
+                let _ = r.bytes(consumed)?;
                 return Ok(true);
             }
         }
@@ -3076,4 +3143,75 @@ mod tests {
         assert_eq!(out_added.len(), 1);
         assert_eq!(out_added[0].0, 24);
     }
+    #[test]
+    fn skips_create_banktank_air_without_truncating_subsequent_slots() {
+        let mut remap = RemapTable::new();
+        remap.record_data_component_type(174, "create:banktank_air".to_string());
+        remap.record_data_component_type(175, "create:inferred_from_recipe".to_string());
+        remap.record_data_component_type(176, "create:schematic_file".to_string());
+        remap.record_data_component_type(177, "create:belt_first_shaft".to_string());
+        remap.record_data_component_type(178, "create:sand_paper_jei".to_string());
+        let reg = BridgeRegistry::new();
+
+        // Encode two consecutive slots in one buffer (simulating CONTAINER_SET_CONTENT):
+        // Slot 0: item_id=1 (stone), count=1, 6 added components (5 Create + 1 vanilla damage=3)
+        // Slot 1: item_id=2 (granite), count=7, 0 components
+        let mut src = Writer::new();
+        // Slot 0
+        src.varint(1); // count
+        src.varint(1); // item_id
+        src.varint(6); // added_count
+        src.varint(0); // removed_count
+        // 174: create:banktank_air (VarInt)
+        src.varint(174);
+        src.varint(900);
+        // 175: create:inferred_from_recipe (Bool)
+        src.varint(175);
+        src.bool(true);
+        // 176: create:schematic_file (String)
+        src.varint(176);
+        src.string("factory.nbt");
+        // 177: create:belt_first_shaft (BlockPos i64)
+        src.varint(177);
+        src.i64(0x0102030405060708);
+        // 178: create:sand_paper_jei (Unit, 0 bytes)
+        src.varint(178);
+        // 3: vanilla minecraft:damage (VarInt)
+        src.varint(3);
+        src.varint(12);
+        // Slot 1
+        src.varint(7); // count
+        src.varint(2); // item_id
+        src.varint(0); // added
+        src.varint(0); // removed
+
+        let mut r = Reader::new(&src.data);
+        let mut out0 = Writer::new();
+        let synced0 = translate_slot_767_to_777(&mut r, &mut out0, &remap, &reg).unwrap();
+        assert!(synced0, "slot 0 must stay synced after skipping Create components");
+
+        let mut out1 = Writer::new();
+        let synced1 = translate_slot_767_to_777(&mut r, &mut out1, &remap, &reg).unwrap();
+        assert!(synced1, "slot 1 must decode cleanly after slot 0");
+        assert_eq!(r.remaining(), 0);
+
+        // Verify slot 0 retained only the vanilla damage component (id_777::DAMAGE = 3, value = 12).
+        let mut r0 = Reader::new(&out0.data);
+        assert_eq!(r0.varint().unwrap(), 1); // count
+        let _ = r0.varint().unwrap(); // mapped item_id
+        assert_eq!(r0.varint().unwrap(), 1); // added_count (only damage)
+        assert_eq!(r0.varint().unwrap(), 0); // removed_count
+        assert_eq!(r0.varint().unwrap(), id_777::DAMAGE);
+        assert_eq!(r0.varint().unwrap(), 12);
+        assert_eq!(r0.remaining(), 0);
+
+        // Verify slot 1 survived intact.
+        let mut r1 = Reader::new(&out1.data);
+        assert_eq!(r1.varint().unwrap(), 7);
+        let _ = r1.varint().unwrap();
+        assert_eq!(r1.varint().unwrap(), 0);
+        assert_eq!(r1.varint().unwrap(), 0);
+        assert_eq!(r1.remaining(), 0);
+    }
+
 }
