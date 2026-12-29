@@ -2127,6 +2127,8 @@ pub fn map_vanilla_item_777_to_767(item_id_777: i32) -> Option<i32> {
 pub const ENTITY_767_ARMOR_STAND: i32 = 3;
 /// `minecraft:falling_block` entity type ID in protocol `767` (`1.21.1`).
 #[allow(dead_code)]
+pub const ENTITY_767_EXPERIENCE_ORB: i32 = 38;
+/// `minecraft:falling_block` entity type ID in protocol `767` (`1.21.1`).
 pub const ENTITY_767_FALLING_BLOCK: i32 = 40;
 /// `minecraft:player` entity type ID in protocol `767` (`1.21.1`).
 #[allow(dead_code)]
@@ -2134,6 +2136,9 @@ pub const ENTITY_767_PLAYER: i32 = 128;
 /// `minecraft:experience_orb` entity type ID in protocol `777` (`26.3`).
 #[allow(dead_code)]
 pub const ENTITY_777_EXPERIENCE_ORB: i32 = 50;
+/// `minecraft:player` entity type ID in protocol `777` (`26.3`).
+#[allow(dead_code)]
+pub const ENTITY_777_PLAYER: i32 = 159;
 
 const ENTITY_NAMES_767: &[&str] = &[
     "minecraft:allay", "minecraft:area_effect_cloud", "minecraft:armadillo", "minecraft:armor_stand",

@@ -859,6 +859,8 @@ fn translate_s2c_unfiltered(
                 .wire_entity_id_for_name("minecraft:player")
                 .unwrap_or(crate::vanilla_registries::ENTITY_767_PLAYER);
             ctx.entities.insert(entity_id, player_wire_type);
+            ctx.entity_target_types
+                .insert(entity_id, crate::vanilla_registries::ENTITY_777_PLAYER);
             ctx.current_dimension = dim;
             ctx.section_count = (info.height / 16).max(1) as usize;
             Ok(TranslationActions::forward_one(s2c_777::LOGIN, out))
@@ -874,6 +876,10 @@ fn translate_s2c_unfiltered(
                 .wire_entity_id_for_name("minecraft:player")
                 .unwrap_or(crate::vanilla_registries::ENTITY_767_PLAYER);
             ctx.entities.insert(ctx.player_entity_id, player_wire_type);
+            ctx.entity_target_types.insert(
+                ctx.player_entity_id,
+                crate::vanilla_registries::ENTITY_777_PLAYER,
+            );
             Ok(TranslationActions::forward_one(s2c_777::RESPAWN, out))
         }
         s2c_767::LEVEL_CHUNK_WITH_LIGHT => {
@@ -916,16 +922,22 @@ fn translate_s2c_unfiltered(
             ))
         }
         s2c_767::ADD_ENTITY => {
-            let Some((out, entity_id, entity_type, is_placeholder)) =
+            let Some((out, entity_id, entity_type, target_entity_777, is_placeholder)) =
                 translate_add_entity_with_info(payload, &ctx.session, &ctx.remap, registry)?
             else {
                 if let Ok(entity_id) = Reader::new(payload).varint() {
                     ctx.entities.remove(&entity_id);
+                    ctx.entity_target_types.remove(&entity_id);
                     ctx.placeholder_entities.remove(&entity_id);
                 }
                 return Ok(TranslationActions::drop_packet());
             };
             ctx.entities.insert(entity_id, entity_type);
+            if let Some(target_777) = target_entity_777 {
+                ctx.entity_target_types.insert(entity_id, target_777);
+            } else {
+                ctx.entity_target_types.remove(&entity_id);
+            }
             if is_placeholder {
                 ctx.placeholder_entities.insert(entity_id);
             } else {
@@ -1281,10 +1293,12 @@ fn translate_s2c_unfiltered(
             let mut peek = Reader::new(payload);
             let entity_id = peek.varint()?;
             let entity_type = ctx.entities.get(&entity_id).copied();
+            let target_entity_777 = ctx.entity_target_types.get(&entity_id).copied();
             let is_placeholder = ctx.placeholder_entities.contains(&entity_id);
-            let out = entity_data::translate_set_entity_data_767_to_777_with_context(
+            let out = entity_data::translate_set_entity_data_767_to_777_with_target(
                 payload,
                 entity_type,
+                target_entity_777,
                 is_placeholder,
                 Some(&ctx.session),
                 &ctx.remap,
@@ -1310,6 +1324,7 @@ fn translate_s2c_unfiltered(
             for _ in 0..count {
                 let entity_id = r.varint()?;
                 ctx.entities.remove(&entity_id);
+                ctx.entity_target_types.remove(&entity_id);
                 ctx.placeholder_entities.remove(&entity_id);
                 if ctx.vehicle_entity_id == Some(entity_id) {
                     ctx.in_vehicle = false;
@@ -1553,6 +1568,18 @@ fn translate_s2c_unfiltered(
         }
         hud::ids_767::clientbound::ADD_EXPERIENCE_ORB => {
             let packets = hud::translate_add_experience_orb_767_to_777(payload)?;
+            if let Ok(entity_id) = Reader::new(payload).varint() {
+                let orb_wire_type = ctx
+                    .remap
+                    .wire_entity_id_for_name("minecraft:experience_orb")
+                    .unwrap_or(crate::vanilla_registries::ENTITY_767_EXPERIENCE_ORB);
+                ctx.entities.insert(entity_id, orb_wire_type);
+                ctx.entity_target_types.insert(
+                    entity_id,
+                    crate::vanilla_registries::ENTITY_777_EXPERIENCE_ORB,
+                );
+                ctx.placeholder_entities.remove(&entity_id);
+            }
             Ok(TranslationActions {
                 forward: packets,
                 ..TranslationActions::default()
@@ -2587,7 +2614,7 @@ pub fn translate_add_entity_767_to_777(
     registry: &BridgeRegistry,
 ) -> WireResult<Option<Vec<u8>>> {
     let session = crate::api::SessionInfo::new("test:25565", "Tester", [0u8; 16]);
-    Ok(translate_add_entity_with_info(payload, &session, remap, registry)?.map(|(out, _, _, _)| out))
+    Ok(translate_add_entity_with_info(payload, &session, remap, registry)?.map(|(out, _, _, _, _)| out))
 }
 
 fn translate_add_entity_with_info(
@@ -2595,7 +2622,7 @@ fn translate_add_entity_with_info(
     session: &crate::api::SessionInfo,
     remap: &RemapTable,
     registry: &BridgeRegistry,
-) -> WireResult<Option<(Vec<u8>, i32, i32, bool)>> {
+) -> WireResult<Option<(Vec<u8>, i32, i32, Option<i32>, bool)>> {
     let mut r = Reader::new(payload);
     let entity_id = r.varint()?;
     let uuid = r.uuid()?;
@@ -2647,7 +2674,25 @@ fn translate_add_entity_with_info(
     w.u8(yaw);
     w.u8(head_yaw);
     w.varint(mapped_data);
-    Ok(Some((w.data, entity_id, entity_type, outcome.is_placeholder)))
+    let target_entity_777 = if outcome.is_placeholder {
+        None
+    } else {
+        remap
+            .entity_resource_name(entity_type)
+            .and_then(|name| crate::vanilla_registries::vanilla_entity_name_to_777(&name))
+            .or_else(|| {
+                remap
+                    .canonical_vanilla_entity_767(entity_type)
+                    .and_then(crate::vanilla_map::map_vanilla_entity_767_to_777)
+            })
+    };
+    Ok(Some((
+        w.data,
+        entity_id,
+        entity_type,
+        target_entity_777,
+        outcome.is_placeholder,
+    )))
 }
 
 /// Translate `PlayerPosition` (`767 -> 777`: adds explicit delta velocity and puts teleport_id first).
@@ -4165,22 +4210,20 @@ mod tests {
         assert_eq!(mr.u8().unwrap(), 0xFF);
         assert_eq!(mr.remaining(), 0);
 
-        // 4. REMOVE_ENTITIES evicts 60; subsequent SET_ENTITY_DATA leaves index 17 unshifted.
+        // 4. REMOVE_ENTITIES evicts 60; subsequent SET_ENTITY_DATA clamps fail-closed to base Entity (0..=7).
         let mut rem = Writer::new();
         rem.varint(1);
         rem.varint(60);
         let rem_act = translate_s2c(&mut ctx, s2c_767::REMOVE_ENTITIES, &rem.data, &reg).unwrap();
         assert_eq!(rem_act.forward, vec![(s2c_777::REMOVE_ENTITIES, rem.data)]);
         assert!(!ctx.entities.contains_key(&60));
+        assert!(!ctx.entity_target_types.contains_key(&60));
         assert!(ctx.entities.contains_key(&50));
 
-        let unshifted =
+        let clamped =
             translate_s2c(&mut ctx, s2c_767::SET_ENTITY_DATA, &cow_meta.data, &reg).unwrap();
-        let mut ur = Reader::new(&unshifted.forward[0].1);
+        let mut ur = Reader::new(&clamped.forward[0].1);
         assert_eq!(ur.varint().unwrap(), 60);
-        assert_eq!(ur.u8().unwrap(), 17);
-        assert_eq!(ur.varint().unwrap(), 0);
-        assert_eq!(ur.i8().unwrap(), 1);
         assert_eq!(ur.u8().unwrap(), 0xFF);
         assert_eq!(ur.remaining(), 0);
 
@@ -7125,6 +7168,107 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 3); // FLOAT
         assert_eq!(r.f32().unwrap(), 4.0);
         assert_eq!(r.u8().unwrap(), 0xFF);
+    }
+
+
+    #[test]
+    fn add_experience_orb_tracks_entity_for_subsequent_set_entity_data() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget { host: "test".into(), port: 25565 });
+        let reg = BridgeRegistry::default();
+
+        let mut orb = Writer::new();
+        orb.varint(777); // entity_id
+        orb.f64(1.0);
+        orb.f64(64.0);
+        orb.f64(2.0);
+        orb.i16(5); // xp value
+        let act = translate_s2c(
+            &mut ctx,
+            hud::ids_767::clientbound::ADD_EXPERIENCE_ORB,
+            &orb.data,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(act.forward.len(), 2);
+        assert_eq!(
+            ctx.entities.get(&777),
+            Some(&crate::vanilla_registries::ENTITY_767_EXPERIENCE_ORB)
+        );
+        assert_eq!(
+            ctx.entity_target_types.get(&777),
+            Some(&crate::vanilla_registries::ENTITY_777_EXPERIENCE_ORB)
+        );
+
+        // Slot 8 (INT DATA_VALUE) is valid for minecraft:experience_orb; slot 9 is out of range.
+        let mut meta = Writer::new();
+        meta.varint(777);
+        meta.u8(8);
+        meta.varint(1); // INT
+        meta.varint(12);
+        meta.u8(9);
+        meta.varint(1); // INT (out of range for experience_orb)
+        meta.varint(99);
+        meta.u8(0xFF);
+        let meta_act =
+            translate_s2c(&mut ctx, s2c_767::SET_ENTITY_DATA, &meta.data, &reg).unwrap();
+        let mut r = Reader::new(&meta_act.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 777);
+        assert_eq!(r.u8().unwrap(), 8);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 12);
+        assert_eq!(r.u8().unwrap(), 0xFF);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn post_1_21_1_add_entity_tracks_target_777_schema_for_set_entity_data() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget { host: "test".into(), port: 25565 });
+        ctx.remap
+            .record_entity(200, "minecraft:happy_ghast".to_string());
+        let reg = BridgeRegistry::default();
+
+        let mut add = Writer::new();
+        add.varint(888); // entity_id
+        add.uuid(0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00);
+        add.varint(200); // minecraft:happy_ghast
+        add.f64(0.0);
+        add.f64(70.0);
+        add.f64(0.0);
+        add.u8(0);
+        add.u8(0);
+        add.u8(0);
+        add.varint(0);
+        add.i16(0);
+        add.i16(0);
+        add.i16(0);
+        let act = translate_s2c(&mut ctx, s2c_767::ADD_ENTITY, &add.data, &reg).unwrap();
+        assert_eq!(act.forward.len(), 1);
+        assert_eq!(ctx.entity_target_types.get(&888), Some(&59)); // happy_ghast in 777
+        assert!(!ctx.placeholder_entities.contains(&888));
+
+        // happy_ghast 26.3 schema is AGEABLE_BOOL2 (len 20): slot 18 is BOOLEAN (8), slot 19 is BOOLEAN (8).
+        // Send valid slot 18 (BOOLEAN), mismatched slot 19 (INT), and OOB slot 20 (BOOLEAN).
+        let mut meta = Writer::new();
+        meta.varint(888);
+        meta.u8(18);
+        meta.varint(8); // BOOLEAN (valid)
+        meta.bool(true);
+        meta.u8(19);
+        meta.varint(1); // INT (mismatch: expected BOOLEAN=8)
+        meta.varint(42);
+        meta.u8(20);
+        meta.varint(8); // BOOLEAN (out of range: len 20)
+        meta.bool(false);
+        meta.u8(0xFF);
+        let meta_act =
+            translate_s2c(&mut ctx, s2c_767::SET_ENTITY_DATA, &meta.data, &reg).unwrap();
+        let mut r = Reader::new(&meta_act.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 888);
+        assert_eq!(r.u8().unwrap(), 18);
+        assert_eq!(r.varint().unwrap(), 8);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.u8().unwrap(), 0xFF);
+        assert_eq!(r.remaining(), 0);
     }
 
 }

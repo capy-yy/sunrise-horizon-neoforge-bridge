@@ -398,10 +398,12 @@ const ENTITY_BASE_SER_777: [i32; 8] = [
 ];
 
 /// Validate a translated `(index_777, ser_777)` entry against the target entity's `777`/`779`
-/// schema. Returns `true` if valid (or if no canonical entity schema is known), or logs a
-/// deduplicated warning and returns `false` so the incompatible entry is dropped cleanly.
+/// schema (keyed by emitted `777` entity ID, canonical `767` ID, or `minecraft:*` resource name).
+/// When no target schema is known, clamps fail-closed against base `Entity` (`0..=7`).
+/// Logs a deduplicated warning and returns `false` on mismatch or out-of-range index.
 #[allow(clippy::too_many_arguments)]
 fn validate_entry_777(
+    target_entity_777: Option<i32>,
     canonical_entity_767: Option<i32>,
     entity_resource_id: Option<&str>,
     entity_type_767: Option<i32>,
@@ -411,20 +413,27 @@ fn validate_entry_777(
     ser_777: i32,
     target: TargetKind,
 ) -> bool {
-    let Some(canonical_et) = canonical_entity_767 else {
-        return true;
-    };
-    let Some(schema) = entity_data_schema::schema_for_canonical_entity_767(canonical_et, target)
-    else {
-        return true;
-    };
+    let schema = target_entity_777
+        .and_then(|id| entity_data_schema::schema_for_entity_777(id, target))
+        .or_else(|| {
+            canonical_entity_767
+                .and_then(|et| entity_data_schema::schema_for_canonical_entity_767(et, target))
+        })
+        .or_else(|| {
+            entity_resource_id
+                .and_then(|name| entity_data_schema::schema_for_entity_name(name, target))
+        })
+        .unwrap_or(&ENTITY_BASE_SER_777);
     match schema.get(usize::from(index_777)) {
         Some(&expected_ser) if expected_ser == ser_777 => true,
         Some(&expected_ser) => {
             let entity_name = entity_resource_id
-                .or_else(|| crate::vanilla_registries::vanilla_entity_767_name(canonical_et))
+                .or_else(|| {
+                    canonical_entity_767
+                        .and_then(crate::vanilla_registries::vanilla_entity_767_name)
+                })
                 .unwrap_or("unknown:entity");
-            let wire_et = entity_type_767.unwrap_or(canonical_et);
+            let wire_et = entity_type_767.or(canonical_entity_767).unwrap_or(-1);
             diag::warn_once(
                 "entity_data_schema_mismatch",
                 &format!("{entity_name}:{index_767}->{index_777}:{ser_767}->{ser_777}"),
@@ -436,9 +445,12 @@ fn validate_entry_777(
         }
         None => {
             let entity_name = entity_resource_id
-                .or_else(|| crate::vanilla_registries::vanilla_entity_767_name(canonical_et))
+                .or_else(|| {
+                    canonical_entity_767
+                        .and_then(crate::vanilla_registries::vanilla_entity_767_name)
+                })
                 .unwrap_or("unknown:entity");
-            let wire_et = entity_type_767.unwrap_or(canonical_et);
+            let wire_et = entity_type_767.or(canonical_entity_767).unwrap_or(-1);
             diag::warn_once(
                 "entity_data_schema_mismatch",
                 &format!("{entity_name}:{index_767}->{index_777}:{ser_767}->{ser_777}:oob"),
@@ -505,9 +517,34 @@ pub fn translate_set_entity_data_767_to_777_with_placeholder(
 /// Translate `ClientboundSetEntityDataPacket` (`767` `0x58` -> `777` `101`) with session context,
 /// [`crate::api::EntityDataSerializerDecoder`] skippers/decoders, and
 /// [`crate::api::EntityMetadataTranslator`] hooks.
+#[allow(dead_code)]
 pub fn translate_set_entity_data_767_to_777_with_context(
     payload: &[u8],
     entity_type_767: Option<i32>,
+    is_placeholder: bool,
+    session: Option<&SessionInfo>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<Vec<u8>> {
+    translate_set_entity_data_767_to_777_with_target(
+        payload,
+        entity_type_767,
+        None,
+        is_placeholder,
+        session,
+        remap,
+        registry,
+    )
+}
+
+/// Translate `ClientboundSetEntityDataPacket` (`767` `0x58` -> `777` `101`) with an explicit
+/// emitted canonical `777` (`26.3`) entity type ID for schema validation, session context,
+/// serializer decoders, and metadata translator hooks.
+#[allow(clippy::too_many_arguments)]
+pub fn translate_set_entity_data_767_to_777_with_target(
+    payload: &[u8],
+    entity_type_767: Option<i32>,
+    target_entity_777: Option<i32>,
     is_placeholder: bool,
     session: Option<&SessionInfo>,
     remap: &RemapTable,
@@ -522,7 +559,7 @@ pub fn translate_set_entity_data_767_to_777_with_context(
     let has_meta_hooks = registry.has_entity_metadata_translators();
     let canonical_entity_767 =
         entity_type_767.and_then(|t| remap.canonical_vanilla_entity_767(t));
-    let entity_resource_id = if has_meta_hooks || (!is_placeholder && canonical_entity_767.is_some()) {
+    let entity_resource_id = if has_meta_hooks || !is_placeholder {
         entity_type_767.and_then(|t| remap.entity_resource_name(t))
     } else {
         None
@@ -606,6 +643,7 @@ pub fn translate_set_entity_data_767_to_777_with_context(
                 let arm_byte = r.i8()?;
                 if is_placeholder
                     || validate_entry_777(
+                        target_entity_777,
                         canonical_entity_767,
                         entity_resource_id.as_deref(),
                         entity_type_767,
@@ -630,6 +668,7 @@ pub fn translate_set_entity_data_767_to_777_with_context(
                 };
                 if is_placeholder
                     || validate_entry_777(
+                        target_entity_777,
                         canonical_entity_767,
                         entity_resource_id.as_deref(),
                         entity_type_767,
@@ -653,6 +692,7 @@ pub fn translate_set_entity_data_767_to_777_with_context(
                 };
                 if is_placeholder
                     || validate_entry_777(
+                        target_entity_777,
                         canonical_entity_767,
                         entity_resource_id.as_deref(),
                         entity_type_767,
@@ -675,6 +715,7 @@ pub fn translate_set_entity_data_767_to_777_with_context(
                 if remaining_ticks <= 0
                     && (is_placeholder
                         || validate_entry_777(
+                            target_entity_777,
                             canonical_entity_767,
                             entity_resource_id.as_deref(),
                             entity_type_767,
@@ -699,6 +740,7 @@ pub fn translate_set_entity_data_767_to_777_with_context(
                 };
                 if is_placeholder
                     || validate_entry_777(
+                        target_entity_777,
                         canonical_entity_767,
                         entity_resource_id.as_deref(),
                         entity_type_767,
@@ -722,6 +764,7 @@ pub fn translate_set_entity_data_767_to_777_with_context(
                 (EntryAction::Standard { index_777 }, Some(ser_777))
                     if is_placeholder
                         || validate_entry_777(
+                            target_entity_777,
                             canonical_entity_767,
                             entity_resource_id.as_deref(),
                             entity_type_767,
@@ -1626,100 +1669,120 @@ mod tests {
         let state_767 = 1000i32;
         let expected_state = remap.remap_block_state(state_767 as u32, &reg) as i32;
 
+        // minecraft:item (58): 2=OptComponent, 8=ItemStack, 12=CompoundTag (dropped).
         let mut src = Writer::new();
         src.varint(99);
-
-        // 2: OptComponent (present)
         src.u8(2);
         src.varint(ser_767::OPTIONAL_COMPONENT);
         src.bool(true);
         write_simple_text(&mut src, "hello");
-
-        // 5: Component
-        src.u8(5);
-        src.varint(ser_767::COMPONENT);
-        write_simple_text(&mut src, "title");
-
-        // 8: ItemStack (empty)
         src.u8(8);
         src.varint(ser_767::ITEM_STACK);
         src.varint(0);
-
-        // 9: BlockState
-        src.u8(9);
-        src.varint(ser_767::BLOCK_STATE);
-        src.varint(state_767);
-
-        // 10: OptBlockState (absent and present)
-        src.u8(10);
-        src.varint(ser_767::OPTIONAL_BLOCK_STATE);
-        src.varint(0);
-        src.u8(11);
-        src.varint(ser_767::OPTIONAL_BLOCK_STATE);
-        src.varint(state_767);
-
-        // 12: CompoundTag (non-player -> dropped)
         src.u8(12);
         src.varint(ser_767::COMPOUND_TAG);
         write_compound_with_int(&mut src, "Foo", 42);
+        src.u8(END_OF_DATA);
+        let out = translate_set_entity_data_767_to_777(&src.data, Some(58), &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 99);
+        assert_eq!(r.u8().unwrap(), 2);
+        assert_eq!(r.varint().unwrap(), ser_777::OPTIONAL_COMPONENT);
+        assert!(r.bool().unwrap());
+        let _ = read_nbt_value(&mut r).unwrap();
+        assert_eq!(r.u8().unwrap(), 8);
+        assert_eq!(r.varint().unwrap(), ser_777::ITEM_STACK);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
 
-        // 13: Particle (dragon_breath = 7 in 767 -> 15 in 777, adds float 1.0)
-        src.u8(13);
+        // minecraft:text_display (105): 23=Component.
+        let mut src = Writer::new();
+        src.varint(100);
+        src.u8(23);
+        src.varint(ser_767::COMPONENT);
+        write_simple_text(&mut src, "title");
+        src.u8(END_OF_DATA);
+        let out = translate_set_entity_data_767_to_777(&src.data, Some(105), &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 100);
+        assert_eq!(r.u8().unwrap(), 23);
+        assert_eq!(r.varint().unwrap(), ser_777::COMPONENT);
+        let _ = read_nbt_value(&mut r).unwrap();
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
+
+        // minecraft:block_display (9): 23=BlockState.
+        let mut src = Writer::new();
+        src.varint(101);
+        src.u8(23);
+        src.varint(ser_767::BLOCK_STATE);
+        src.varint(state_767);
+        src.u8(END_OF_DATA);
+        let out = translate_set_entity_data_767_to_777(&src.data, Some(9), &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 101);
+        assert_eq!(r.u8().unwrap(), 23);
+        assert_eq!(r.varint().unwrap(), ser_777::BLOCK_STATE);
+        assert_eq!(r.varint().unwrap(), expected_state);
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
+
+        // minecraft:enderman (33): 16=OptBlockState (absent and present).
+        for (raw_state, exp) in [(0, 0), (state_767, expected_state)] {
+            let mut src = Writer::new();
+            src.varint(102);
+            src.u8(16);
+            src.varint(ser_767::OPTIONAL_BLOCK_STATE);
+            src.varint(raw_state);
+            src.u8(END_OF_DATA);
+            let out =
+                translate_set_entity_data_767_to_777(&src.data, Some(33), &remap, &reg).unwrap();
+            let mut r = Reader::new(&out);
+            assert_eq!(r.varint().unwrap(), 102);
+            assert_eq!(r.u8().unwrap(), 16);
+            assert_eq!(r.varint().unwrap(), ser_777::OPTIONAL_BLOCK_STATE);
+            assert_eq!(r.varint().unwrap(), exp);
+            assert_eq!(r.u8().unwrap(), END_OF_DATA);
+            assert_eq!(r.remaining(), 0);
+        }
+
+        // minecraft:area_effect_cloud (1): 10=Particle (dragon_breath = 7 -> 15, adds float 1.0).
+        let mut src = Writer::new();
+        src.varint(103);
+        src.u8(10);
         src.varint(ser_767::PARTICLE);
         src.varint(7);
+        src.u8(END_OF_DATA);
+        let out = translate_set_entity_data_767_to_777(&src.data, Some(1), &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 103);
+        assert_eq!(r.u8().unwrap(), 10);
+        assert_eq!(r.varint().unwrap(), ser_777::PARTICLE);
+        assert_eq!(r.varint().unwrap(), 15);
+        assert_eq!(r.f32().unwrap(), 1.0);
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
 
-        // 14: Particles (list of 2: block=1 + angry_villager=0)
-        src.u8(14);
+        // minecraft:zombie (124): 10=Particles (list of 2: block=1 + angry_villager=0).
+        let mut src = Writer::new();
+        src.varint(104);
+        src.u8(10);
         src.varint(ser_767::PARTICLES);
         src.varint(2);
         src.varint(1); // block
         src.varint(state_767);
         src.varint(0); // angry_villager (0 -> 0)
-
         src.u8(END_OF_DATA);
-
-        let out = translate_set_entity_data_767_to_777(&src.data, None, &remap, &reg).unwrap();
+        let out = translate_set_entity_data_767_to_777(&src.data, Some(124), &remap, &reg).unwrap();
         let mut r = Reader::new(&out);
-        assert_eq!(r.varint().unwrap(), 99);
-
-        assert_eq!(r.u8().unwrap(), 2);
-        assert_eq!(r.varint().unwrap(), ser_777::OPTIONAL_COMPONENT);
-        assert!(r.bool().unwrap());
-        let _ = read_nbt_value(&mut r).unwrap();
-
-        assert_eq!(r.u8().unwrap(), 5);
-        assert_eq!(r.varint().unwrap(), ser_777::COMPONENT);
-        let _ = read_nbt_value(&mut r).unwrap();
-
-        assert_eq!(r.u8().unwrap(), 8);
-        assert_eq!(r.varint().unwrap(), ser_777::ITEM_STACK);
-        assert_eq!(r.varint().unwrap(), 0);
-
-        assert_eq!(r.u8().unwrap(), 9);
-        assert_eq!(r.varint().unwrap(), ser_777::BLOCK_STATE);
-        assert_eq!(r.varint().unwrap(), expected_state);
-
+        assert_eq!(r.varint().unwrap(), 104);
         assert_eq!(r.u8().unwrap(), 10);
-        assert_eq!(r.varint().unwrap(), ser_777::OPTIONAL_BLOCK_STATE);
-        assert_eq!(r.varint().unwrap(), 0);
-
-        assert_eq!(r.u8().unwrap(), 11);
-        assert_eq!(r.varint().unwrap(), ser_777::OPTIONAL_BLOCK_STATE);
-        assert_eq!(r.varint().unwrap(), expected_state);
-
-        // CompoundTag at 12 was dropped; next entry is Particle at 13.
-        assert_eq!(r.u8().unwrap(), 13);
-        assert_eq!(r.varint().unwrap(), ser_777::PARTICLE);
-        assert_eq!(r.varint().unwrap(), 15);
-        assert_eq!(r.f32().unwrap(), 1.0);
-
-        assert_eq!(r.u8().unwrap(), 14);
         assert_eq!(r.varint().unwrap(), ser_777::PARTICLES);
         assert_eq!(r.varint().unwrap(), 2);
         assert_eq!(r.varint().unwrap(), 1);
         assert_eq!(r.varint().unwrap(), expected_state);
         assert_eq!(r.varint().unwrap(), 0);
-
         assert_eq!(r.u8().unwrap(), END_OF_DATA);
         assert_eq!(r.remaining(), 0);
     }
@@ -1729,60 +1792,95 @@ mod tests {
         let remap = RemapTable::new();
         let reg = BridgeRegistry::default();
 
+        // minecraft:cat (15, AgeableMob): 767 slot 19 -> 777 slot 20 CAT_VARIANT (22 -> 21).
         let mut src = Writer::new();
         src.varint(55);
-        // Cat variant (22 -> 21)
-        src.u8(20);
+        src.u8(19);
         src.varint(ser_767::CAT_VARIANT);
         src.varint(3);
-        // Wolf variant ref (holder 4 -> 0-based id 3, ser 23 -> 25)
+        src.u8(END_OF_DATA);
+        let out = translate_set_entity_data_767_to_777(&src.data, Some(15), &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 55);
+        assert_eq!(r.u8().unwrap(), 20);
+        assert_eq!(r.varint().unwrap(), ser_777::CAT_VARIANT);
+        assert_eq!(r.varint().unwrap(), 8); // siamese: 767 id 3 -> 777 id 8
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
+
+        // minecraft:wolf (122): 767 slot 22 -> 777 slot 23 WOLF_VARIANT (ref kept, inline dropped).
+        let mut src = Writer::new();
+        src.varint(56);
         src.u8(22);
         src.varint(ser_767::WOLF_VARIANT);
-        src.varint(4);
-        // Wolf variant inline (holder 0 with biome tag) -> consumed & dropped
-        src.u8(23);
+        src.varint(4); // holder 4 -> 0-based id 3
+        src.u8(END_OF_DATA);
+        let out =
+            translate_set_entity_data_767_to_777(&src.data, Some(entity_767::WOLF), &remap, &reg)
+                .unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 56);
+        assert_eq!(r.u8().unwrap(), 23);
+        assert_eq!(r.varint().unwrap(), ser_777::WOLF_VARIANT);
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
+
+        let mut src = Writer::new();
+        src.varint(57);
+        src.u8(22);
         src.varint(ser_767::WOLF_VARIANT);
-        src.varint(0);
+        src.varint(0); // inline wolf variant -> consumed & dropped
         src.string("minecraft:entity/wolf/wolf");
         src.string("minecraft:entity/wolf/wolf_tame");
         src.string("minecraft:entity/wolf/wolf_angry");
         src.varint(0); // tag form
         src.string("minecraft:is_forest");
-        // Frog variant (24 -> 27)
+        src.u8(END_OF_DATA);
+        let out =
+            translate_set_entity_data_767_to_777(&src.data, Some(entity_767::WOLF), &remap, &reg)
+                .unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 57);
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
+
+        // minecraft:frog (43, AgeableMob): 767 slot 17 -> 777 slot 18 FROG_VARIANT (24 -> 27).
+        let mut src = Writer::new();
+        src.varint(58);
         src.u8(17);
         src.varint(ser_767::FROG_VARIANT);
         src.varint(2);
-        // Painting variant inline (holder 0 -> appends title=false, author=false)
+        src.u8(END_OF_DATA);
+        let out = translate_set_entity_data_767_to_777(&src.data, Some(43), &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 58);
+        assert_eq!(r.u8().unwrap(), 18);
+        assert_eq!(r.varint().unwrap(), ser_777::FROG_VARIANT);
+        assert_eq!(r.varint().unwrap(), 0); // cold: 767 id 2 -> 777 id 0
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
+
+        // minecraft:painting (73): 767 slot 8 -> 777 slot 9 PAINTING_VARIANT (inline + ref).
+        let mut src = Writer::new();
+        src.varint(59);
         src.u8(8);
         src.varint(ser_767::PAINTING_VARIANT);
         src.varint(0);
         src.varint(2);
         src.varint(1);
         src.string("minecraft:kebab");
-        // Painting variant ref (holder 5 -> kept as 5)
-        src.u8(9);
-        src.varint(ser_767::PAINTING_VARIANT);
-        src.varint(5);
         src.u8(END_OF_DATA);
-
-        let out = translate_set_entity_data_767_to_777(&src.data, None, &remap, &reg).unwrap();
+        let out = translate_set_entity_data_767_to_777(
+            &src.data,
+            Some(entity_767::PAINTING),
+            &remap,
+            &reg,
+        )
+        .unwrap();
         let mut r = Reader::new(&out);
-        assert_eq!(r.varint().unwrap(), 55);
-
-        assert_eq!(r.u8().unwrap(), 20);
-        assert_eq!(r.varint().unwrap(), ser_777::CAT_VARIANT);
-        assert_eq!(r.varint().unwrap(), 8); // siamese: 767 id 3 -> 777 id 8
-
-        assert_eq!(r.u8().unwrap(), 22);
-        assert_eq!(r.varint().unwrap(), ser_777::WOLF_VARIANT);
-        assert_eq!(r.varint().unwrap(), 3);
-
-        // Inline wolf variant at 23 was dropped.
-        assert_eq!(r.u8().unwrap(), 17);
-        assert_eq!(r.varint().unwrap(), ser_777::FROG_VARIANT);
-        assert_eq!(r.varint().unwrap(), 0); // cold: 767 id 2 -> 777 id 0
-
-        assert_eq!(r.u8().unwrap(), 8);
+        assert_eq!(r.varint().unwrap(), 59);
+        assert_eq!(r.u8().unwrap(), 9);
         assert_eq!(r.varint().unwrap(), ser_777::PAINTING_VARIANT);
         assert_eq!(r.varint().unwrap(), 0);
         assert_eq!(r.varint().unwrap(), 2);
@@ -1790,11 +1888,27 @@ mod tests {
         assert_eq!(r.string(64).unwrap(), "minecraft:kebab");
         assert!(!r.bool().unwrap()); // title
         assert!(!r.bool().unwrap()); // author
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
 
+        let mut src = Writer::new();
+        src.varint(60);
+        src.u8(8);
+        src.varint(ser_767::PAINTING_VARIANT);
+        src.varint(5);
+        src.u8(END_OF_DATA);
+        let out = translate_set_entity_data_767_to_777(
+            &src.data,
+            Some(entity_767::PAINTING),
+            &remap,
+            &reg,
+        )
+        .unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 60);
         assert_eq!(r.u8().unwrap(), 9);
         assert_eq!(r.varint().unwrap(), ser_777::PAINTING_VARIANT);
         assert_eq!(r.varint().unwrap(), 5);
-
         assert_eq!(r.u8().unwrap(), END_OF_DATA);
         assert_eq!(r.remaining(), 0);
     }
@@ -1820,7 +1934,8 @@ mod tests {
         src.i8(1);
         src.u8(END_OF_DATA);
 
-        let out = translate_set_entity_data_767_to_777(&src.data, None, &remap, &reg).unwrap();
+        // Entity type 58 = minecraft:item (slot 8 is ITEM_STACK).
+        let out = translate_set_entity_data_767_to_777(&src.data, Some(58), &remap, &reg).unwrap();
         let mut r = Reader::new(&out);
         assert_eq!(r.varint().unwrap(), 77);
         assert_eq!(r.u8().unwrap(), 8);
@@ -1843,7 +1958,8 @@ mod tests {
         src.varint(9999);
         src.u8(END_OF_DATA);
 
-        let out = translate_set_entity_data_767_to_777(&src.data, None, &remap, &reg).unwrap();
+        // Entity type 1 = minecraft:area_effect_cloud (slot 10 is PARTICLE).
+        let out = translate_set_entity_data_767_to_777(&src.data, Some(1), &remap, &reg).unwrap();
         let mut r = Reader::new(&out);
         assert_eq!(r.varint().unwrap(), 78);
         assert_eq!(r.u8().unwrap(), 0);
@@ -1999,10 +2115,11 @@ mod tests {
         src.varint(5);
         src.u8(END_OF_DATA);
 
-        let out = translate_set_entity_data_767_to_777(&src.data, None, &remap, &reg).unwrap();
+        // Entity type 113 = minecraft:villager (AgeableMob: 767 slot 18 -> 777 slot 19 VILLAGER_DATA).
+        let out = translate_set_entity_data_767_to_777(&src.data, Some(113), &remap, &reg).unwrap();
         let mut r = Reader::new(&out);
         assert_eq!(r.varint().unwrap(), 12);
-        assert_eq!(r.u8().unwrap(), 18);
+        assert_eq!(r.u8().unwrap(), 19);
         assert_eq!(r.varint().unwrap(), ser_777::VILLAGER_DATA);
         assert_eq!(r.varint().unwrap(), 2); // plains fallback
         assert_eq!(
@@ -2040,10 +2157,11 @@ mod tests {
         src.varint(2);
         src.u8(END_OF_DATA);
 
-        let out = translate_set_entity_data_767_to_777(&src.data, None, &remap, &reg).unwrap();
+        // Entity type 113 = minecraft:villager (AgeableMob: 767 slot 18 -> 777 slot 19 VILLAGER_DATA).
+        let out = translate_set_entity_data_767_to_777(&src.data, Some(113), &remap, &reg).unwrap();
         let mut r = Reader::new(&out);
         assert_eq!(r.varint().unwrap(), 19);
-        assert_eq!(r.u8().unwrap(), 18);
+        assert_eq!(r.u8().unwrap(), 19);
         assert_eq!(r.varint().unwrap(), ser_777::VILLAGER_DATA);
         assert_eq!(r.varint().unwrap(), 5); // runtime plains
         assert_eq!(r.varint().unwrap(), 4); // runtime none
@@ -2084,7 +2202,7 @@ mod tests {
         src.varint(42);
         src.bytes(&[0xAA, 0xBB]);
         // Modded particle 200 inside PARTICLE serializer (3-byte option payload).
-        src.u8(13);
+        src.u8(10);
         src.varint(ser_767::PARTICLE);
         src.varint(200);
         src.bytes(&[0x11, 0x22, 0x33]);
@@ -2097,11 +2215,12 @@ mod tests {
         src.bool(true);
         src.u8(END_OF_DATA);
 
-        let out = translate_set_entity_data_767_to_777(&src.data, None, &remap, &reg).unwrap();
+        // Entity type 1 = minecraft:area_effect_cloud (slot 10 is PARTICLE).
+        let out = translate_set_entity_data_767_to_777(&src.data, Some(1), &remap, &reg).unwrap();
         let mut r = Reader::new(&out);
         assert_eq!(r.varint().unwrap(), 77);
         // Particle fallback (poof) survived.
-        assert_eq!(r.u8().unwrap(), 13);
+        assert_eq!(r.u8().unwrap(), 10);
         assert_eq!(r.varint().unwrap(), ser_777::PARTICLE);
         let _poof_id = r.varint().unwrap();
         // Trailing vanilla flags and no_gravity survived intact.
@@ -2320,6 +2439,96 @@ mod tests {
         assert_eq!(r.u8().unwrap(), 9);
         assert_eq!(r.varint().unwrap(), ser_777::FLOAT);
         assert_eq!(r.f32().unwrap(), 20.0);
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
+    }
+
+
+    #[test]
+    fn validates_post_1_21_1_minecraft_entities_against_full_777_schema() {
+        let mut remap = RemapTable::new();
+        remap.record_entity(200, "minecraft:happy_ghast".to_string());
+        remap.record_entity(201, "minecraft:creaking".to_string());
+        let reg = BridgeRegistry::default();
+
+        // minecraft:happy_ghast (777 schema len 20: AGEABLE_BOOL2, slot 18=BOOL, 19=BOOL).
+        // Send valid slot 0 (BYTE), valid slot 18 (BOOL), mismatched slot 19 (INT), and OOB slot 20 (BOOL).
+        let mut src = Writer::new();
+        src.varint(400);
+        src.u8(0);
+        src.varint(ser_767::BYTE);
+        src.i8(0x20);
+        src.u8(18);
+        src.varint(ser_767::BOOLEAN);
+        src.bool(true);
+        src.u8(19);
+        src.varint(ser_767::INT);
+        src.varint(7);
+        src.u8(20);
+        src.varint(ser_767::BOOLEAN);
+        src.bool(false);
+        src.u8(END_OF_DATA);
+
+        let out = translate_set_entity_data_767_to_777(&src.data, Some(200), &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 400);
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), ser_777::BYTE);
+        assert_eq!(r.i8().unwrap(), 0x20);
+        assert_eq!(r.u8().unwrap(), 18);
+        assert_eq!(r.varint().unwrap(), ser_777::BOOLEAN);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
+
+        // minecraft:creaking (777 schema: [..16.. , 8, 8, 8, 11], len 20).
+        // Slot 19 is OPTIONAL_BLOCK_POS (11); send INT at 19 -> must drop.
+        let mut src = Writer::new();
+        src.varint(401);
+        src.u8(16);
+        src.varint(ser_767::BOOLEAN);
+        src.bool(true);
+        src.u8(19);
+        src.varint(ser_767::INT);
+        src.varint(123);
+        src.u8(END_OF_DATA);
+        let out = translate_set_entity_data_767_to_777(&src.data, Some(201), &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 401);
+        assert_eq!(r.u8().unwrap(), 16);
+        assert_eq!(r.varint().unwrap(), ser_777::BOOLEAN);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn unknown_entity_clamps_fail_closed_to_base_entity_schema() {
+        let remap = RemapTable::new();
+        let reg = BridgeRegistry::default();
+
+        let mut src = Writer::new();
+        src.varint(500);
+        // Valid base slot 0 (BYTE) -> kept.
+        src.u8(0);
+        src.varint(ser_767::BYTE);
+        src.i8(0x01);
+        // Mismatched base slot 1 (expected INT, sent BOOLEAN) -> dropped.
+        src.u8(1);
+        src.varint(ser_767::BOOLEAN);
+        src.bool(true);
+        // Out-of-range slot 8 (ITEM_STACK) -> dropped (clamped to 0..=7).
+        src.u8(8);
+        src.varint(ser_767::ITEM_STACK);
+        src.varint(0);
+        src.u8(END_OF_DATA);
+
+        let out = translate_set_entity_data_767_to_777(&src.data, None, &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 500);
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.varint().unwrap(), ser_777::BYTE);
+        assert_eq!(r.i8().unwrap(), 0x01);
         assert_eq!(r.u8().unwrap(), END_OF_DATA);
         assert_eq!(r.remaining(), 0);
     }

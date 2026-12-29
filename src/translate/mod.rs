@@ -210,6 +210,8 @@ pub struct ConnectionTranslator {
     pub containers: containers::ContainerShadowCache,
     /// Tracked entity ID -> 767 entity type ID mapping for the current dimension.
     pub entities: std::collections::HashMap<i32, i32>,
+    /// Tracked entity ID -> emitted canonical `777` (`26.3`) entity type ID for schema validation.
+    pub entity_target_types: std::collections::HashMap<i32, i32>,
     /// Tracked entity IDs spawned via placeholder/modded entity remapping (metadata sanitized).
     pub placeholder_entities: std::collections::HashSet<i32>,
     /// Negotiated `*:menu_extra` revision (`0` if unnegotiated or unsupported).
@@ -270,6 +272,7 @@ impl ConnectionTranslator {
             recipe_book: gameplay::RecipeBookTracker::new(),
             containers: containers::ContainerShadowCache::new(),
             entities: std::collections::HashMap::new(),
+            entity_target_types: std::collections::HashMap::new(),
             placeholder_entities: std::collections::HashSet::new(),
             menu_extra_revision: 0,
             recent_blocks: std::collections::HashMap::new(),
@@ -295,6 +298,7 @@ impl ConnectionTranslator {
     /// Clear per-dimension entity and riding/shift tracking state (e.g. on Login and Respawn).
     pub fn reset_dimension_state(&mut self) {
         self.entities.clear();
+        self.entity_target_types.clear();
         self.placeholder_entities.clear();
         self.recent_blocks.clear();
         self.containers.clear();
@@ -462,6 +466,7 @@ impl ConnectionTranslator {
                             &mut self.remap,
                             RemapTable::new_for_target(self.target),
                         ));
+                        self.entity_target_types.clear();
                         self.placeholder_entities.clear();
                     } else {
                         self.reset_dimension_state();
