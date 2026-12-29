@@ -114,6 +114,7 @@ pub fn translate_s2c_for_target(
     packet_id: i32,
     payload: &[u8],
     session: &mut SessionInfo,
+    registry: &BridgeRegistry,
     target: TargetKind,
     pending_client_compression: &mut Option<i32>,
 ) -> WireResult<TranslationActions> {
