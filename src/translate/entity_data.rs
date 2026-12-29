@@ -13,7 +13,7 @@ use crate::api::{
 use crate::diag;
 use crate::remap::RemapTable;
 use crate::target::TargetKind;
-use crate::translate::{item, particle, text};
+use crate::translate::{entity_data_schema, item, particle, text};
 use crate::vanilla_registries::{is_ageable_mob_767, ENTITY_767_PLAYER};
 use crate::wire::{read_nbt_value, NbtValue, Reader, WireError, WireResult, Writer};
 
@@ -397,6 +397,61 @@ const ENTITY_BASE_SER_777: [i32; 8] = [
     ser_777::INT,                // 7: ticks frozen
 ];
 
+/// Validate a translated `(index_777, ser_777)` entry against the target entity's `777`/`779`
+/// schema. Returns `true` if valid (or if no canonical entity schema is known), or logs a
+/// deduplicated warning and returns `false` so the incompatible entry is dropped cleanly.
+#[allow(clippy::too_many_arguments)]
+fn validate_entry_777(
+    canonical_entity_767: Option<i32>,
+    entity_resource_id: Option<&str>,
+    entity_type_767: Option<i32>,
+    index_767: u8,
+    index_777: u8,
+    ser_767: i32,
+    ser_777: i32,
+    target: TargetKind,
+) -> bool {
+    let Some(canonical_et) = canonical_entity_767 else {
+        return true;
+    };
+    let Some(schema) = entity_data_schema::schema_for_canonical_entity_767(canonical_et, target)
+    else {
+        return true;
+    };
+    match schema.get(usize::from(index_777)) {
+        Some(&expected_ser) if expected_ser == ser_777 => true,
+        Some(&expected_ser) => {
+            let entity_name = entity_resource_id
+                .or_else(|| crate::vanilla_registries::vanilla_entity_767_name(canonical_et))
+                .unwrap_or("unknown:entity");
+            let wire_et = entity_type_767.unwrap_or(canonical_et);
+            diag::warn_once(
+                "entity_data_schema_mismatch",
+                &format!("{entity_name}:{index_767}->{index_777}:{ser_767}->{ser_777}"),
+                &format!(
+                    "dropping SET_ENTITY_DATA entry on '{entity_name}' (wire type {wire_et}): index {index_767}->{index_777}, serializer {ser_767}->{ser_777} != expected {expected_ser}"
+                ),
+            );
+            false
+        }
+        None => {
+            let entity_name = entity_resource_id
+                .or_else(|| crate::vanilla_registries::vanilla_entity_767_name(canonical_et))
+                .unwrap_or("unknown:entity");
+            let wire_et = entity_type_767.unwrap_or(canonical_et);
+            diag::warn_once(
+                "entity_data_schema_mismatch",
+                &format!("{entity_name}:{index_767}->{index_777}:{ser_767}->{ser_777}:oob"),
+                &format!(
+                    "dropping SET_ENTITY_DATA entry on '{entity_name}' (wire type {wire_et}): index {index_767}->{index_777} out of range (schema len {}), serializer {ser_767}->{ser_777}",
+                    schema.len()
+                ),
+            );
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 pub fn translate_set_entity_data_767_to_777(
     payload: &[u8],
@@ -465,7 +520,9 @@ pub fn translate_set_entity_data_767_to_777_with_context(
     w.varint(entity_id);
 
     let has_meta_hooks = registry.has_entity_metadata_translators();
-    let entity_resource_id = if has_meta_hooks {
+    let canonical_entity_767 =
+        entity_type_767.and_then(|t| remap.canonical_vanilla_entity_767(t));
+    let entity_resource_id = if has_meta_hooks || (!is_placeholder && canonical_entity_767.is_some()) {
         entity_type_767.and_then(|t| remap.entity_resource_name(t))
     } else {
         None
@@ -536,7 +593,7 @@ pub fn translate_set_entity_data_767_to_777_with_context(
                 EntryAction::Drop
             }
         } else {
-            classify_entry(entity_type_767, index_767, ser_767, remap.target)
+            classify_entry(canonical_entity_767, index_767, ser_767, remap.target)
         };
 
         let val_start = r.rest();
@@ -547,9 +604,22 @@ pub fn translate_set_entity_data_767_to_777_with_context(
         match action {
             EntryAction::PlayerMainHand => {
                 let arm_byte = r.i8()?;
-                emit_entry_header(&mut entry_w, 15, ser_777::HUMANOID_ARM);
-                // Matches `sunrise-protocol::entity_data::humanoid_arm_id`: 1=right, else left(0).
-                entry_w.varint(i32::from(arm_byte == 1));
+                if is_placeholder
+                    || validate_entry_777(
+                        canonical_entity_767,
+                        entity_resource_id.as_deref(),
+                        entity_type_767,
+                        index_767,
+                        15,
+                        ser_767,
+                        ser_777::HUMANOID_ARM,
+                        remap.target,
+                    )
+                {
+                    emit_entry_header(&mut entry_w, 15, ser_777::HUMANOID_ARM);
+                    // Matches `sunrise-protocol::entity_data::humanoid_arm_id`: 1=right, else left(0).
+                    entry_w.varint(i32::from(arm_byte == 1));
+                }
                 handled_special = true;
             }
             EntryAction::PlayerShoulderParrot { index_777 } => {
@@ -558,8 +628,21 @@ pub fn translate_set_entity_data_767_to_777_with_context(
                     Some(variant) => variant + 1,
                     None => 0,
                 };
-                emit_entry_header(&mut entry_w, index_777, ser_777::OPTIONAL_UNSIGNED_INT);
-                entry_w.varint(encoded);
+                if is_placeholder
+                    || validate_entry_777(
+                        canonical_entity_767,
+                        entity_resource_id.as_deref(),
+                        entity_type_767,
+                        index_767,
+                        index_777,
+                        ser_767,
+                        ser_777::OPTIONAL_UNSIGNED_INT,
+                        remap.target,
+                    )
+                {
+                    emit_entry_header(&mut entry_w, index_777, ser_777::OPTIONAL_UNSIGNED_INT);
+                    entry_w.varint(encoded);
+                }
                 handled_special = true;
             }
             EntryAction::MooshroomType => {
@@ -568,15 +651,40 @@ pub fn translate_set_entity_data_767_to_777_with_context(
                     "brown" => 1,
                     _ => 0,
                 };
-                emit_entry_header(&mut entry_w, 18, ser_777::INT);
-                entry_w.varint(id);
+                if is_placeholder
+                    || validate_entry_777(
+                        canonical_entity_767,
+                        entity_resource_id.as_deref(),
+                        entity_type_767,
+                        index_767,
+                        18,
+                        ser_767,
+                        ser_777::INT,
+                        remap.target,
+                    )
+                {
+                    emit_entry_header(&mut entry_w, 18, ser_777::INT);
+                    entry_w.varint(id);
+                }
                 handled_special = true;
             }
             EntryAction::AngerTimeToEndTime { index_777 } => {
                 let remaining_ticks = r.varint()?;
                 // 777 stores absolute game time (`-1` when calm); drop positive ticks because
                 // this packet carries no world clock to convert relative duration into end time.
-                if remaining_ticks <= 0 {
+                if remaining_ticks <= 0
+                    && (is_placeholder
+                        || validate_entry_777(
+                            canonical_entity_767,
+                            entity_resource_id.as_deref(),
+                            entity_type_767,
+                            index_767,
+                            index_777,
+                            ser_767,
+                            ser_777::LONG,
+                            remap.target,
+                        ))
+                {
                     emit_entry_header(&mut entry_w, index_777, ser_777::LONG);
                     entry_w.varlong(-1);
                 }
@@ -589,8 +697,21 @@ pub fn translate_set_entity_data_767_to_777_with_context(
                 } else {
                     0
                 };
-                emit_entry_header(&mut entry_w, 11, ser_777::OPTIONAL_BLOCK_STATE);
-                entry_w.varint(mapped);
+                if is_placeholder
+                    || validate_entry_777(
+                        canonical_entity_767,
+                        entity_resource_id.as_deref(),
+                        entity_type_767,
+                        index_767,
+                        11,
+                        ser_767,
+                        ser_777::OPTIONAL_BLOCK_STATE,
+                        remap.target,
+                    )
+                {
+                    emit_entry_header(&mut entry_w, 11, ser_777::OPTIONAL_BLOCK_STATE);
+                    entry_w.varint(mapped);
+                }
                 handled_special = true;
             }
             EntryAction::Standard { .. } | EntryAction::Drop => {}
@@ -598,7 +719,21 @@ pub fn translate_set_entity_data_767_to_777_with_context(
 
         if !handled_special {
             let target = match (action, map_serializer_767_to_777(ser_767)) {
-                (EntryAction::Standard { index_777 }, Some(ser_777)) => Some((index_777, ser_777)),
+                (EntryAction::Standard { index_777 }, Some(ser_777))
+                    if is_placeholder
+                        || validate_entry_777(
+                            canonical_entity_767,
+                            entity_resource_id.as_deref(),
+                            entity_type_767,
+                            index_767,
+                            index_777,
+                            ser_767,
+                            ser_777,
+                            remap.target,
+                        ) =>
+                {
+                    Some((index_777, ser_777))
+                }
                 _ => None,
             };
 
@@ -1179,8 +1314,8 @@ mod tests {
             assert_eq!(r.u8().unwrap(), END_OF_DATA);
         }
 
-        // Non-AgeableMob (zombie = 124) and Squid (101) do not shift index 16/17.
-        for et in [124, 101] {
+        // Non-AgeableMob (zombie = 124) does not shift index 17 (special_type Int).
+        {
             let mut src = Writer::new();
             src.varint(11);
             src.u8(17);
@@ -1188,12 +1323,29 @@ mod tests {
             src.varint(2);
             src.u8(END_OF_DATA);
             let out =
-                translate_set_entity_data_767_to_777(&src.data, Some(et), &remap, &reg).unwrap();
+                translate_set_entity_data_767_to_777(&src.data, Some(124), &remap, &reg).unwrap();
             let mut r = Reader::new(&out);
             assert_eq!(r.varint().unwrap(), 11);
             assert_eq!(r.u8().unwrap(), 17);
             assert_eq!(r.varint().unwrap(), ser_777::INT);
             assert_eq!(r.varint().unwrap(), 2);
+            assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        }
+        // Squid (101) does not shift index 16 (Bool).
+        {
+            let mut src = Writer::new();
+            src.varint(11);
+            src.u8(16);
+            src.varint(ser_767::BOOLEAN);
+            src.bool(true);
+            src.u8(END_OF_DATA);
+            let out =
+                translate_set_entity_data_767_to_777(&src.data, Some(101), &remap, &reg).unwrap();
+            let mut r = Reader::new(&out);
+            assert_eq!(r.varint().unwrap(), 11);
+            assert_eq!(r.u8().unwrap(), 16);
+            assert_eq!(r.varint().unwrap(), ser_777::BOOLEAN);
+            assert!(r.bool().unwrap());
             assert_eq!(r.u8().unwrap(), END_OF_DATA);
         }
     }
@@ -2030,11 +2182,18 @@ mod tests {
         let reg = BridgeRegistry::new();
         let mut src = Writer::new();
         src.varint(7);
-        for idx in [19u8, 20, 21] {
-            src.u8(idx);
-            src.varint(ser_767::BOOLEAN);
-            src.bool(true);
-        }
+        // 19: converting (Bool), 20: villager_data (VillagerData), 21: flag (Bool)
+        src.u8(19);
+        src.varint(ser_767::BOOLEAN);
+        src.bool(true);
+        src.u8(20);
+        src.varint(ser_767::VILLAGER_DATA);
+        src.varint(2); // plains
+        src.varint(0); // none
+        src.varint(1); // level
+        src.u8(21);
+        src.varint(ser_767::BOOLEAN);
+        src.bool(true);
         src.u8(END_OF_DATA);
 
         let remap_777 = RemapTable::new_for_target(TargetKind::Sunrise777);
@@ -2047,11 +2206,15 @@ mod tests {
         .unwrap();
         let mut r777 = Reader::new(&out_777);
         assert_eq!(r777.varint().unwrap(), 7);
-        for expected in [19u8, 20, 21] {
-            assert_eq!(r777.u8().unwrap(), expected);
-            assert_eq!(r777.varint().unwrap(), ser_777::BOOLEAN);
-            assert!(r777.bool().unwrap());
-        }
+        assert_eq!(r777.u8().unwrap(), 19);
+        assert_eq!(r777.varint().unwrap(), ser_777::BOOLEAN);
+        assert!(r777.bool().unwrap());
+        assert_eq!(r777.u8().unwrap(), 20);
+        assert_eq!(r777.varint().unwrap(), ser_777::VILLAGER_DATA);
+        let _ = (r777.varint().unwrap(), r777.varint().unwrap(), r777.varint().unwrap());
+        assert_eq!(r777.u8().unwrap(), 21);
+        assert_eq!(r777.varint().unwrap(), ser_777::BOOLEAN);
+        assert!(r777.bool().unwrap());
         assert_eq!(r777.u8().unwrap(), END_OF_DATA);
 
         let remap_779 = RemapTable::new_for_target(TargetKind::Horizon779);
@@ -2064,11 +2227,101 @@ mod tests {
         .unwrap();
         let mut r779 = Reader::new(&out_779);
         assert_eq!(r779.varint().unwrap(), 7);
-        for expected in [20u8, 21, 22] {
-            assert_eq!(r779.u8().unwrap(), expected);
-            assert_eq!(r779.varint().unwrap(), ser_777::BOOLEAN);
-            assert!(r779.bool().unwrap());
-        }
+        assert_eq!(r779.u8().unwrap(), 20);
+        assert_eq!(r779.varint().unwrap(), ser_777::BOOLEAN);
+        assert!(r779.bool().unwrap());
+        assert_eq!(r779.u8().unwrap(), 21);
+        assert_eq!(r779.varint().unwrap(), ser_777::VILLAGER_DATA);
+        let _ = (r779.varint().unwrap(), r779.varint().unwrap(), r779.varint().unwrap());
+        assert_eq!(r779.u8().unwrap(), 22);
+        assert_eq!(r779.varint().unwrap(), ser_777::BOOLEAN);
+        assert!(r779.bool().unwrap());
         assert_eq!(r779.u8().unwrap(), END_OF_DATA);
     }
+    #[test]
+    fn resolves_shifted_vanilla_entity_wire_ids_before_classify_entry() {
+        let mut remap = RemapTable::new();
+        remap.record_entity(200, "minecraft:player".to_string());
+        remap.record_entity(201, "minecraft:wolf".to_string());
+        let reg = BridgeRegistry::default();
+
+        // Shifted minecraft:player (wire id 200): absorption 15->17, main hand 18->15(HUMANOID_ARM).
+        let mut player_src = Writer::new();
+        player_src.varint(1);
+        player_src.u8(15);
+        player_src.varint(ser_767::FLOAT);
+        player_src.f32(2.5);
+        player_src.u8(18);
+        player_src.varint(ser_767::BYTE);
+        player_src.i8(1);
+        player_src.u8(END_OF_DATA);
+
+        let out = translate_set_entity_data_767_to_777(&player_src.data, Some(200), &remap, &reg)
+            .unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.u8().unwrap(), 17);
+        assert_eq!(r.varint().unwrap(), ser_777::FLOAT);
+        assert_eq!(r.f32().unwrap(), 2.5);
+        assert_eq!(r.u8().unwrap(), 15);
+        assert_eq!(r.varint().unwrap(), ser_777::HUMANOID_ARM);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+
+        // Shifted minecraft:wolf (wire id 201): anger time 21(INT)->22(LONG) when calm.
+        let mut wolf_src = Writer::new();
+        wolf_src.varint(2);
+        wolf_src.u8(21);
+        wolf_src.varint(ser_767::INT);
+        wolf_src.varint(0);
+        wolf_src.u8(END_OF_DATA);
+
+        let out = translate_set_entity_data_767_to_777(&wolf_src.data, Some(201), &remap, &reg)
+            .unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.u8().unwrap(), 22);
+        assert_eq!(r.varint().unwrap(), ser_777::LONG);
+        assert_eq!(r.varlong().unwrap(), -1);
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+    }
+
+    #[test]
+    fn drops_mismatched_serializer_and_out_of_range_slot_against_777_schema() {
+        let remap = RemapTable::new();
+        let reg = BridgeRegistry::default();
+
+        // On minecraft:player (len 21):
+        // - index 0 with INT (mismatches expected BYTE=0) -> dropped
+        // - index 25 with BOOLEAN (out of range for len 21, e.g. Mixin-injected slot) -> dropped
+        // - index 9 with FLOAT (LivingEntity health, valid!) -> preserved
+        let mut src = Writer::new();
+        src.varint(5);
+        src.u8(0);
+        src.varint(ser_767::INT);
+        src.varint(999);
+        src.u8(25);
+        src.varint(ser_767::BOOLEAN);
+        src.bool(true);
+        src.u8(9);
+        src.varint(ser_767::FLOAT);
+        src.f32(20.0);
+        src.u8(END_OF_DATA);
+
+        let out = translate_set_entity_data_767_to_777(
+            &src.data,
+            Some(ENTITY_767_PLAYER),
+            &remap,
+            &reg,
+        )
+        .unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.u8().unwrap(), 9);
+        assert_eq!(r.varint().unwrap(), ser_777::FLOAT);
+        assert_eq!(r.f32().unwrap(), 20.0);
+        assert_eq!(r.u8().unwrap(), END_OF_DATA);
+        assert_eq!(r.remaining(), 0);
+    }
+
 }

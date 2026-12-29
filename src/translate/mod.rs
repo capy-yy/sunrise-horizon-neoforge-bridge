@@ -6,6 +6,7 @@ pub mod block_entities;
 pub mod configuration;
 pub mod containers;
 pub mod entity_data;
+pub(crate) mod entity_data_schema;
 pub mod gameplay;
 pub mod handshake;
 pub mod hud;

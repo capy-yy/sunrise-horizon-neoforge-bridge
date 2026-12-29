@@ -709,6 +709,23 @@ pub fn translate_open_book_767_to_777(payload: &[u8]) -> WireResult<Vec<u8>> {
 // 6. Commands, recipes, cooldowns & combat kill
 // ===========================================================================
 
+/// Built-in wire skippers for NeoForge's own `minecraft:command_argument_type` parsers.
+///
+/// Addon skippers registered via [`BridgeRegistry::skip_command_argument`] take precedence.
+fn skip_builtin_modded_command_arg(parser_name: &str, rest: &[u8]) -> Option<usize> {
+    match parser_name {
+        // `NeoForgeMod.MODID_COMMAND_ARGUMENT_TYPE` (`SingletonArgumentInfo<ModIdArgument>`): 0 bytes.
+        "neoforge:modid" => Some(0),
+        // `NeoForgeMod.ENUM_COMMAND_ARGUMENT_TYPE` (`EnumArgument.Info`): writes enum class name UTF string.
+        "neoforge:enum" => {
+            let mut sub = Reader::new(rest);
+            let _ = sub.string(32767).ok()?;
+            Some(rest.len() - sub.remaining())
+        }
+        _ => None,
+    }
+}
+
 struct CommandNode {
     flags: u8,
     children: Vec<i32>,
@@ -771,7 +788,10 @@ pub fn translate_commands_767_to_777(
                 let parser_name = remap
                     .command_argument_type_name(wire_parser)
                     .unwrap_or_else(|| format!("unknown:command_arg_{wire_parser}"));
-                if let Some(consumed) = registry.skip_command_argument(&parser_name, r.rest()) {
+                if let Some(consumed) = registry
+                    .skip_command_argument(&parser_name, r.rest())
+                    .or_else(|| skip_builtin_modded_command_arg(&parser_name, r.rest()))
+                {
                     if consumed <= r.remaining() {
                         let _ = r.bytes(consumed)?;
                         let mut pw = Writer::with_capacity(1);
@@ -1925,4 +1945,72 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 0);
         assert!(diag::count("dropped_attribute", "mymod:mana") >= 1);
     }
+    #[test]
+    fn commands_neoforge_modid_and_enum_degrade_without_truncating() {
+        let mut remap = RemapTable::new();
+        remap.record_command_argument_type(59, "neoforge:modid".to_string());
+        remap.record_command_argument_type(60, "neoforge:enum".to_string());
+        let reg = BridgeRegistry::new();
+
+        // Build 4 nodes:
+        // 0: root (children [1, 2, 3])
+        // 1: argument "mod" with neoforge:modid (wire id 59, 0-byte properties)
+        // 2: argument "mode" with neoforge:enum (wire id 60, UTF class name)
+        // 3: literal "after" (must survive intact, proving no truncation)
+        let mut src = Writer::new();
+        src.varint(4);
+        // Node 0: root
+        src.u8(0x00);
+        src.varint(3);
+        src.varint(1);
+        src.varint(2);
+        src.varint(3);
+        // Node 1: argument neoforge:modid
+        src.u8(0x02);
+        src.varint(0);
+        src.string("mod");
+        src.varint(59);
+        // Node 2: argument neoforge:enum
+        src.u8(0x02);
+        src.varint(0);
+        src.string("mode");
+        src.varint(60);
+        src.string("net.neoforged.neoforge.common.NeoForgeMod$TestEnum");
+        // Node 3: literal "after"
+        src.u8(0x01);
+        src.varint(0);
+        src.string("after");
+        // root_index = 0
+        src.varint(0);
+
+        let out = translate_commands_767_to_777(&src.data, &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 4);
+        // Node 0
+        assert_eq!(r.u8().unwrap(), 0x00);
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.varint().unwrap(), 3);
+        // Node 1 -> brigadier:string (5) with SINGLE_WORD (0)
+        assert_eq!(r.u8().unwrap(), 0x02);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.string(32767).unwrap(), "mod");
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.varint().unwrap(), 0);
+        // Node 2 -> brigadier:string (5) with SINGLE_WORD (0)
+        assert_eq!(r.u8().unwrap(), 0x02);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.string(32767).unwrap(), "mode");
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.varint().unwrap(), 0);
+        // Node 3 -> preserved literal "after"
+        assert_eq!(r.u8().unwrap(), 0x01);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.string(32767).unwrap(), "after");
+        // root_index = 0
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+    }
+
 }

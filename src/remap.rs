@@ -718,6 +718,27 @@ impl RemapTable {
             .id_777
     }
 
+    /// Return the canonical `767` entity type ID (handling NeoForge registry shifts).
+    pub fn canonical_vanilla_entity_767(&self, entity_type_id: i32) -> Option<i32> {
+        if let Some(res_id) = self.entity_ids.get(&entity_type_id) {
+            if !is_vanilla_id(res_id) {
+                return None;
+            }
+            return vanilla_registries::vanilla_entity_name_to_767(res_id);
+        }
+        if (0..=VANILLA_1_21_1_MAX_ENTITY_ID).contains(&entity_type_id) {
+            return Some(entity_type_id);
+        }
+        None
+    }
+
+    /// Return the wire `767` entity type ID for a resource name if present in the frozen registry.
+    pub fn wire_entity_id_for_name(&self, resource_id: &str) -> Option<i32> {
+        self.entity_ids
+            .iter()
+            .find_map(|(&id, name)| (name == resource_id).then_some(id))
+    }
+
     /// Resolve the resource name of a NeoForge 767 entity type ID, preferring the frozen registry.
     pub fn entity_resource_name(&self, entity_type_id: i32) -> Option<String> {
         if let Some(name) = self.entity_ids.get(&entity_type_id) {

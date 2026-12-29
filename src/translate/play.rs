@@ -854,8 +854,11 @@ fn translate_s2c_unfiltered(
             ctx.reset_dimension_state();
             ctx.c2s_play_remap = None;
             ctx.player_entity_id = entity_id;
-            ctx.entities
-                .insert(entity_id, crate::vanilla_registries::ENTITY_767_PLAYER);
+            let player_wire_type = ctx
+                .remap
+                .wire_entity_id_for_name("minecraft:player")
+                .unwrap_or(crate::vanilla_registries::ENTITY_767_PLAYER);
+            ctx.entities.insert(entity_id, player_wire_type);
             ctx.current_dimension = dim;
             ctx.section_count = (info.height / 16).max(1) as usize;
             Ok(TranslationActions::forward_one(s2c_777::LOGIN, out))
@@ -866,10 +869,11 @@ fn translate_s2c_unfiltered(
             ctx.current_dimension = dim;
             ctx.section_count = (info.height / 16).max(1) as usize;
             ctx.reset_dimension_state();
-            ctx.entities.insert(
-                ctx.player_entity_id,
-                crate::vanilla_registries::ENTITY_767_PLAYER,
-            );
+            let player_wire_type = ctx
+                .remap
+                .wire_entity_id_for_name("minecraft:player")
+                .unwrap_or(crate::vanilla_registries::ENTITY_767_PLAYER);
+            ctx.entities.insert(ctx.player_entity_id, player_wire_type);
             Ok(TranslationActions::forward_one(s2c_777::RESPAWN, out))
         }
         s2c_767::LEVEL_CHUNK_WITH_LIGHT => {
@@ -2619,7 +2623,8 @@ fn translate_add_entity_with_info(
     let yaw = r.u8()?;
     let head_yaw = r.u8()?;
     let data = r.varint()?;
-    let mapped_data = if entity_type == crate::vanilla_registries::ENTITY_767_FALLING_BLOCK
+    let mapped_data = if remap.canonical_vanilla_entity_767(entity_type)
+        == Some(crate::vanilla_registries::ENTITY_767_FALLING_BLOCK)
         && data >= 0
     {
         remap.remap_block_state(data as u32, registry) as i32
@@ -4126,11 +4131,11 @@ mod tests {
         assert_eq!(fbr.varint().unwrap(), 3_813); // dandelion state in 777
         assert_eq!(fbr.remaining(), 0);
 
-        // 3. ADD_ENTITY for AgeableMob (22 = cow) -> SET_ENTITY_DATA index 17 shifts to 18.
+        // 3. ADD_ENTITY for AgeableMob (87 = sheep) -> SET_ENTITY_DATA index 17 (wool Byte) shifts to 18.
         let mut cow = Writer::new();
         cow.varint(60);
         cow.uuid(0xCCDD);
-        cow.varint(22);
+        cow.varint(87);
         cow.f64(1.0);
         cow.f64(64.0);
         cow.f64(1.0);
@@ -7073,4 +7078,53 @@ mod tests {
         );
         assert_eq!(ctx.remap.target, TargetKind::Horizon779);
     }
+    #[test]
+    fn login_uses_shifted_player_wire_id_for_set_entity_data() {
+        let mut ctx = ConnectionTranslator::new(UpstreamTarget::parse("127.0.0.1").unwrap());
+        ctx.remap.record_entity(200, "minecraft:player".to_string());
+        ctx.remap.record_entity(128, "create:seat".to_string());
+        let reg = BridgeRegistry::new();
+
+        // Minimal valid 767 LOGIN packet with entity_id = 42.
+        let mut login = Writer::new();
+        login.i32(42);
+        login.bool(false); // hardcore
+        login.varint(1); // 1 dimension
+        login.string("minecraft:overworld");
+        login.varint(20); // max_players
+        login.varint(10); // view_distance
+        login.varint(10); // simulation_distance
+        login.bool(false); // reduced_debug_info
+        login.bool(true); // enable_respawn_screen
+        login.bool(false); // do_limited_crafting
+        login.varint(0); // dimension_type
+        login.string("minecraft:overworld");
+        login.i64(0); // hashed_seed
+        login.u8(0); // game_type
+        login.i8(-1); // previous_game_type
+        login.bool(false); // is_debug
+        login.bool(false); // is_flat
+        login.bool(false); // has_death_location
+        login.varint(0); // portal_cooldown
+        login.bool(false); // enforces_secure_chat
+
+        let _ = translate_s2c(&mut ctx, s2c_767::LOGIN, &login.data, &reg).unwrap();
+        assert_eq!(ctx.entities.get(&42), Some(&200));
+
+        // Player absorption (index 15, Float) must remap to index 17 even though wire ID is 200.
+        let mut meta = Writer::new();
+        meta.varint(42);
+        meta.u8(15);
+        meta.varint(3); // FLOAT
+        meta.f32(4.0);
+        meta.u8(0xFF);
+        let act = translate_s2c(&mut ctx, s2c_767::SET_ENTITY_DATA, &meta.data, &reg).unwrap();
+        let mut r = Reader::new(&act.forward[0].1);
+        assert_eq!(r.varint().unwrap(), 42);
+        assert_eq!(r.u8().unwrap(), 17);
+        assert_eq!(r.varint().unwrap(), 3); // FLOAT
+        assert_eq!(r.f32().unwrap(), 4.0);
+        assert_eq!(r.u8().unwrap(), 0xFF);
+    }
+
 }
