@@ -72,6 +72,18 @@ impl ChannelSpec {
     }
 }
 
+/// Outcome returned by a registered Login custom query (`0x04`) handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LoginQueryResponse {
+    /// Answer the server's Login custom query with `understood = true` and the given payload bytes.
+    Reply(Vec<u8>),
+    /// Decline to handle this query (fall back to the next handler, or `understood = false`).
+    NotUnderstood,
+    /// Abort the connection and disconnect the client during Login with the given reason message.
+    Disconnect(String),
+}
+
 /// Outcome returned by a registered Configuration or Play custom payload handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -650,6 +662,10 @@ pub struct RegistrySyncReport {
     pub drift_samples: Vec<String>,
 }
 
+/// Handler invoked for S2C Login custom query (`0x04`) packets on a registered channel.
+pub type LoginQueryHandler =
+    Arc<dyn Fn(&SessionInfo, &[u8]) -> LoginQueryResponse + Send + Sync + 'static>;
+
 pub type PayloadHandler =
     Arc<dyn Fn(&SessionInfo, &[u8], &mut PayloadReply) -> PayloadAction + Send + Sync + 'static>;
 pub type PacketFilter = Arc<dyn Fn(&SessionInfo, &[u8]) -> Option<Vec<u8>> + Send + Sync + 'static>;
@@ -719,6 +735,8 @@ pub(crate) struct ItemMapResolution {
 /// fallback providers, server matchers, and session lifecycle hooks.
 #[derive(Default)]
 pub(crate) struct BridgeRegistry {
+    login_query_handlers: BTreeMap<String, Vec<LoginQueryHandler>>,
+    fallback_login_query_handlers: BTreeMap<String, Vec<LoginQueryHandler>>,
     config_channels: BTreeMap<String, RegisteredChannel>,
     play_channels: BTreeMap<String, RegisteredChannel>,
     clientbound_filters: BTreeMap<i32, Vec<RegisteredPacketFilter>>,
@@ -767,6 +785,28 @@ pub(crate) struct BridgeRegistry {
 impl BridgeRegistry {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn register_login_query_handler(
+        &mut self,
+        channel: String,
+        handler: LoginQueryHandler,
+    ) {
+        self.login_query_handlers
+            .entry(channel)
+            .or_default()
+            .push(handler);
+    }
+
+    pub(crate) fn register_fallback_login_query_handler(
+        &mut self,
+        channel: String,
+        handler: LoginQueryHandler,
+    ) {
+        self.fallback_login_query_handlers
+            .entry(channel)
+            .or_default()
+            .push(handler);
     }
 
     pub(crate) fn register_config_channel(&mut self, spec: ChannelSpec, handler: PayloadHandler) {
@@ -1157,6 +1197,31 @@ impl BridgeRegistry {
             .values()
             .map(|entry| entry.spec.clone())
             .collect()
+    }
+
+    pub(crate) fn dispatch_login_query(
+        &self,
+        channel: &str,
+        session: &SessionInfo,
+        data: &[u8],
+    ) -> LoginQueryResponse {
+        if let Some(handlers) = self.login_query_handlers.get(channel) {
+            for handler in handlers {
+                match handler(session, data) {
+                    LoginQueryResponse::NotUnderstood => continue,
+                    other => return other,
+                }
+            }
+        }
+        if let Some(handlers) = self.fallback_login_query_handlers.get(channel) {
+            for handler in handlers {
+                match handler(session, data) {
+                    LoginQueryResponse::NotUnderstood => continue,
+                    other => return other,
+                }
+            }
+        }
+        LoginQueryResponse::NotUnderstood
     }
 
     pub(crate) fn dispatch_config_payload(
@@ -1729,6 +1794,34 @@ static REGISTRY: OnceLock<RwLock<BridgeRegistry>> = OnceLock::new();
 
 pub(crate) fn global_registry() -> &'static RwLock<BridgeRegistry> {
     REGISTRY.get_or_init(|| RwLock::new(BridgeRegistry::new()))
+}
+
+/// Register a Login-phase custom query (`ClientboundCustomQueryPacket`, `0x04`) handler
+/// for a specific channel identifier (e.g. `"automodpack:connect"`).
+///
+/// Primary handlers run before fallback handlers registered via
+/// [`register_fallback_login_query_handler`]. Returning [`LoginQueryResponse::NotUnderstood`]
+/// allows subsequent handlers to inspect the query; if no handler claims it, the bridge
+/// replies with `understood = false`.
+pub fn register_login_query_handler<F>(channel: impl Into<String>, handler: F)
+where
+    F: Fn(&SessionInfo, &[u8]) -> LoginQueryResponse + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_login_query_handler(channel.into(), Arc::new(handler));
+    }
+}
+
+/// Register a fallback Login-phase custom query (`0x04`) handler for a specific channel
+/// identifier. Invoked only when no primary handler registered via
+/// [`register_login_query_handler`] claims the query.
+pub fn register_fallback_login_query_handler<F>(channel: impl Into<String>, handler: F)
+where
+    F: Fn(&SessionInfo, &[u8]) -> LoginQueryResponse + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = global_registry().write() {
+        guard.register_fallback_login_query_handler(channel.into(), Arc::new(handler));
+    }
 }
 
 /// Register a NeoForge Configuration-phase custom channel and its payload handler.

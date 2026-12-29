@@ -4,7 +4,7 @@
 //! - NeoForge 767 `LoginFinished` (id 2): `GameProfile` + `strict_error_handling: bool` (1 byte).
 //! - Sunrise 777 `LoginFinished` (id 2): `GameProfile` + `session: u128` (16 bytes).
 
-use crate::api::SessionInfo;
+use crate::api::{BridgeRegistry, LoginQueryResponse, SessionInfo};
 use crate::target::TargetKind;
 use crate::translate::{CompressionUpdate, ProtocolState, TranslationActions};
 use crate::wire::{Reader, WireResult, Writer};
@@ -98,10 +98,12 @@ pub fn translate_s2c(
     session: &mut SessionInfo,
 ) -> WireResult<TranslationActions> {
     let mut pending = None;
+    let registry = BridgeRegistry::new();
     translate_s2c_for_target(
         packet_id,
         payload,
         session,
+        &registry,
         TargetKind::Sunrise777,
         &mut pending,
     )
@@ -112,6 +114,7 @@ pub fn translate_s2c_for_target(
     packet_id: i32,
     payload: &[u8],
     session: &mut SessionInfo,
+    registry: &BridgeRegistry,
     target: TargetKind,
     pending_client_compression: &mut Option<i32>,
 ) -> WireResult<TranslationActions> {
@@ -150,16 +153,42 @@ pub fn translate_s2c_for_target(
             })
         }
         s2c::CUSTOM_QUERY => {
-            // Answer any login plugin query with `understood = false` so login proceeds cleanly.
             let mut r = Reader::new(payload);
             let transaction = r.varint()?;
-            let mut reply = Writer::new();
-            reply.varint(transaction);
-            reply.bool(false);
-            Ok(TranslationActions {
-                reply_to_sender: vec![(c2s::CUSTOM_QUERY_ANSWER, reply.data)],
-                ..TranslationActions::default()
-            })
+            let channel = r.string(32767)?;
+            let query_data = r.rest();
+
+            match registry.dispatch_login_query(&channel, session, query_data) {
+                LoginQueryResponse::Reply(response_bytes) => {
+                    let mut reply = Writer::new();
+                    reply.varint(transaction);
+                    reply.bool(true);
+                    reply.bytes(&response_bytes);
+                    Ok(TranslationActions {
+                        reply_to_sender: vec![(c2s::CUSTOM_QUERY_ANSWER, reply.data)],
+                        ..TranslationActions::default()
+                    })
+                }
+                LoginQueryResponse::NotUnderstood => {
+                    let mut reply = Writer::new();
+                    reply.varint(transaction);
+                    reply.bool(false);
+                    Ok(TranslationActions {
+                        reply_to_sender: vec![(c2s::CUSTOM_QUERY_ANSWER, reply.data)],
+                        ..TranslationActions::default()
+                    })
+                }
+                LoginQueryResponse::Disconnect(reason) => {
+                    let mut w = Writer::new();
+                    let json = format!(r#"{{"text":"{}"}}"#, escape_json_string(&reason));
+                    w.string(&json);
+                    Ok(TranslationActions {
+                        forward: vec![(s2c::DISCONNECT, w.data)],
+                        disconnect_reason: Some(reason),
+                        ..TranslationActions::default()
+                    })
+                }
+            }
         }
         s2c::DISCONNECT | s2c::HELLO | s2c::COOKIE_REQUEST => {
             Ok(TranslationActions::forward_one(packet_id, payload.to_vec()))
@@ -219,6 +248,26 @@ pub fn translate_login_finished_767_for_target(
         w.u8(options);
     }
     Ok((w.data, name, uuid))
+}
+
+
+fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -281,6 +330,7 @@ mod tests {
             s2c::COMPRESSION,
             &comp.data,
             &mut session,
+            &BridgeRegistry::new(),
             TargetKind::Horizon779,
             &mut pending,
         )
@@ -300,6 +350,7 @@ mod tests {
             s2c::LOGIN_FINISHED,
             &lf.data,
             &mut session,
+            &BridgeRegistry::new(),
             TargetKind::Horizon779,
             &mut pending,
         )
@@ -330,5 +381,106 @@ mod tests {
             Some(CompressionUpdate::ClientInbound(Some(256)))
         );
         assert_eq!(ack_act.next_state, Some(ProtocolState::Configuration));
+    }
+
+    #[test]
+    fn custom_query_dispatches_primary_over_fallback_and_defaults_to_not_understood() {
+        use std::sync::Arc;
+
+        let mut registry = BridgeRegistry::new();
+        registry.register_fallback_login_query_handler(
+            "automodpack:connect".to_owned(),
+            Arc::new(|_session, _data| LoginQueryResponse::Reply(vec![0x00])),
+        );
+        registry.register_fallback_login_query_handler(
+            "custom:override".to_owned(),
+            Arc::new(|_session, _data| LoginQueryResponse::Reply(vec![0x01])),
+        );
+        registry.register_login_query_handler(
+            "custom:override".to_owned(),
+            Arc::new(|_session, _data| LoginQueryResponse::Reply(vec![0x02])),
+        );
+        registry.register_login_query_handler(
+            "custom:deny".to_owned(),
+            Arc::new(|_session, _data| LoginQueryResponse::Disconnect("blocked".to_owned())),
+        );
+
+        let mut session = SessionInfo::new("127.0.0.1:25565", "TestPlayer", [0u8; 16]);
+        let mut pending = None;
+
+        // 1. Fallback handler replies with understood = true + [0x00]
+        let mut q = Writer::new();
+        q.varint(-102);
+        q.string("automodpack:connect");
+        q.string("{}");
+        let act = translate_s2c_for_target(
+            s2c::CUSTOM_QUERY,
+            &q.data,
+            &mut session,
+            &registry,
+            TargetKind::Sunrise777,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(act.reply_to_sender.len(), 1);
+        assert_eq!(act.reply_to_sender[0].0, c2s::CUSTOM_QUERY_ANSWER);
+        let mut r = Reader::new(&act.reply_to_sender[0].1);
+        assert_eq!(r.varint().unwrap(), -102);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.rest(), &[0x00]);
+
+        // 2. Primary handler overrides fallback handler
+        let mut q2 = Writer::new();
+        q2.varint(7);
+        q2.string("custom:override");
+        let act2 = translate_s2c_for_target(
+            s2c::CUSTOM_QUERY,
+            &q2.data,
+            &mut session,
+            &registry,
+            TargetKind::Sunrise777,
+            &mut pending,
+        )
+        .unwrap();
+        let mut r2 = Reader::new(&act2.reply_to_sender[0].1);
+        assert_eq!(r2.varint().unwrap(), 7);
+        assert!(r2.bool().unwrap());
+        assert_eq!(r2.rest(), &[0x02]);
+
+        // 3. Unhandled channel replies understood = false
+        let mut q3 = Writer::new();
+        q3.varint(9);
+        q3.string("other:unknown");
+        q3.bytes(&[1, 2, 3]);
+        let act3 = translate_s2c_for_target(
+            s2c::CUSTOM_QUERY,
+            &q3.data,
+            &mut session,
+            &registry,
+            TargetKind::Sunrise777,
+            &mut pending,
+        )
+        .unwrap();
+        let mut r3 = Reader::new(&act3.reply_to_sender[0].1);
+        assert_eq!(r3.varint().unwrap(), 9);
+        assert!(!r3.bool().unwrap());
+        assert_eq!(r3.remaining(), 0);
+
+        // 4. Disconnect response forwards Login Disconnect
+        let mut q4 = Writer::new();
+        q4.varint(10);
+        q4.string("custom:deny");
+        let act4 = translate_s2c_for_target(
+            s2c::CUSTOM_QUERY,
+            &q4.data,
+            &mut session,
+            &registry,
+            TargetKind::Sunrise777,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(act4.forward.len(), 1);
+        assert_eq!(act4.forward[0].0, s2c::DISCONNECT);
+        assert_eq!(act4.disconnect_reason.as_deref(), Some("blocked"));
     }
 }
