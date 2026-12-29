@@ -2127,6 +2127,8 @@ pub fn map_vanilla_item_777_to_767(item_id_777: i32) -> Option<i32> {
 pub const ENTITY_767_ARMOR_STAND: i32 = 3;
 /// `minecraft:falling_block` entity type ID in protocol `767` (`1.21.1`).
 #[allow(dead_code)]
+pub const ENTITY_767_EXPERIENCE_ORB: i32 = 38;
+/// `minecraft:falling_block` entity type ID in protocol `767` (`1.21.1`).
 pub const ENTITY_767_FALLING_BLOCK: i32 = 40;
 /// `minecraft:player` entity type ID in protocol `767` (`1.21.1`).
 #[allow(dead_code)]
@@ -2134,6 +2136,9 @@ pub const ENTITY_767_PLAYER: i32 = 128;
 /// `minecraft:experience_orb` entity type ID in protocol `777` (`26.3`).
 #[allow(dead_code)]
 pub const ENTITY_777_EXPERIENCE_ORB: i32 = 50;
+/// `minecraft:player` entity type ID in protocol `777` (`26.3`).
+#[allow(dead_code)]
+pub const ENTITY_777_PLAYER: i32 = 159;
 
 const ENTITY_NAMES_767: &[&str] = &[
     "minecraft:allay", "minecraft:area_effect_cloud", "minecraft:armadillo", "minecraft:armor_stand",
@@ -2227,6 +2232,23 @@ const ENTITY_NAME_TO_777: &[(&str, i32)] = &[
     ("zombie", 154), ("zombie_horse", 155), ("zombie_nautilus", 156),
     ("zombie_villager", 157), ("zombified_piglin", 158),
 ];
+
+/// Look up the static canonical `26.3` (`777`) entity type ID (`0..=160`) by name
+/// (`minecraft:...` or bare), ignoring runtime `registries.json` wire-ID overrides.
+/// Handles the `1.21.1` renames `boat` -> `oak_boat`, `chest_boat` -> `oak_chest_boat`,
+/// and `potion` -> `splash_potion`.
+#[inline]
+pub(crate) fn canonical_entity_name_to_777(name: &str) -> Option<i32> {
+    let path = strip_minecraft_prefix(name)?;
+    let path = match path {
+        "boat" => "oak_boat",
+        "chest_boat" => "oak_chest_boat",
+        "potion" => "splash_potion",
+        other => other,
+    };
+    let idx = ENTITY_NAME_TO_777.binary_search_by_key(&path, |&(k, _)| k).ok()?;
+    Some(ENTITY_NAME_TO_777[idx].1)
+}
 
 /// Look up a vanilla Sunrise `26.3` (`777`) entity type ID by name (`minecraft:...` or bare).
 /// Handles the `1.21.1` renames `boat` -> `oak_boat`, `chest_boat` -> `oak_chest_boat`,

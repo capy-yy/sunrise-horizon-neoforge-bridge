@@ -324,7 +324,10 @@ impl RemapTable {
                     );
                     break;
                 }
-            } else if let Some(raw_count) = registry.count_block_states(name) {
+            } else if let Some(raw_count) = registry
+                .count_block_states(name)
+                .or_else(|| builtin_modded_block_state_count(name))
+            {
                 let count = raw_count.max(1);
                 if cursor <= VANILLA_1_21_1_MAX_BLOCK_STATE_ID {
                     self.first_shift_or_halt_cursor.get_or_insert(cursor);
@@ -1297,6 +1300,18 @@ fn strip_mc(id: &str) -> &str {
     id.strip_prefix("minecraft:").unwrap_or(id)
 }
 
+/// Built-in state counts for common modded `1.21.1` blocks so block-state cursor
+/// reconstruction does not halt when no dedicated addon mod is installed.
+///
+/// Addon counters/schemas registered via [`BridgeRegistry::count_block_states`] always take precedence.
+fn builtin_modded_block_state_count(name: &str) -> Option<u32> {
+    match name {
+        // OmniCrossbow 1.21.1 (`HoneySlickBlock extends HoneyBlock`): `FACING` (6 directions).
+        "omnicrossbow:honey_slick" => Some(6),
+        _ => None,
+    }
+}
+
 fn is_vanilla_id(res_id: &str) -> bool {
     res_id.starts_with("minecraft:") || !res_id.contains(':')
 }
@@ -1760,4 +1775,45 @@ mod tests {
             .unwrap();
         assert_eq!(table.remap_menu(menu_767), Some(9));
     }
+
+    #[test]
+    fn builtin_omnicrossbow_honey_slick_advances_block_state_cursor_by_6() {
+        let mut remap = RemapTable::new();
+        let mut reg = BridgeRegistry::new();
+        reg.register_block_state_counter(
+            "testmod".into(),
+            std::sync::Arc::new(|name| (name == "testmod:after_slick").then_some(2)),
+        );
+
+        remap.record_block_registry(0, "minecraft:air".into());
+        remap.record_block_registry(1, "omnicrossbow:honey_slick".into());
+        remap.record_block_registry(2, "testmod:after_slick".into());
+        remap.rebuild_block_states_from_registry(&reg);
+
+        // air = 1 state (0), honey_slick = 6 states (26684..26690), after_slick = 2 states (26690..26692).
+        let slick_start = VANILLA_1_21_1_MAX_BLOCK_STATE_ID + 1;
+        assert_eq!(
+            remap.block_resource_name_from_state(slick_start).as_deref(),
+            Some("omnicrossbow:honey_slick")
+        );
+        assert_eq!(
+            remap
+                .block_resource_name_from_state(slick_start + 5)
+                .as_deref(),
+            Some("omnicrossbow:honey_slick")
+        );
+        assert_eq!(
+            remap
+                .block_resource_name_from_state(slick_start + 6)
+                .as_deref(),
+            Some("testmod:after_slick")
+        );
+        assert_eq!(
+            remap
+                .block_resource_name_from_state(slick_start + 7)
+                .as_deref(),
+            Some("testmod:after_slick")
+        );
+    }
+
 }

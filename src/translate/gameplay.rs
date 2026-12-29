@@ -716,6 +716,8 @@ fn skip_builtin_modded_command_arg(parser_name: &str, rest: &[u8]) -> Option<usi
     match parser_name {
         // `NeoForgeMod.MODID_COMMAND_ARGUMENT_TYPE` (`SingletonArgumentInfo<ModIdArgument>`): 0 bytes.
         "neoforge:modid" => Some(0),
+        // `NeoForgePonder.CONFIG_PATH_ARGUMENT_TYPE` (`SingletonArgumentInfo<ConfigPathArgument>`): 0 bytes.
+        "ponder:config_path" => Some(0),
         // `NeoForgeMod.ENUM_COMMAND_ARGUMENT_TYPE` (`EnumArgument.Info`): writes enum class name UTF string.
         "neoforge:enum" => {
             let mut sub = Reader::new(rest);
@@ -2009,6 +2011,56 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 0);
         assert_eq!(r.string(32767).unwrap(), "after");
         // root_index = 0
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+    }
+
+
+    #[test]
+    fn skips_ponder_config_path_without_truncating_command_tree() {
+        let mut remap = RemapTable::new();
+        remap.record_command_argument_type(62, "ponder:config_path".to_string());
+        let reg = BridgeRegistry::default();
+
+        // 3 nodes: 0 = root (children: [1, 2]), 1 = argument(ponder:config_path), 2 = literal("after")
+        let mut w = Writer::new();
+        w.varint(3);
+        // Node 0: root
+        w.u8(0x00);
+        w.varint(2);
+        w.varint(1);
+        w.varint(2);
+        // Node 1: argument with ponder:config_path (0 property bytes)
+        w.u8(0x02);
+        w.varint(0);
+        w.string("path");
+        w.varint(62);
+        // Node 2: literal("after")
+        w.u8(0x01);
+        w.varint(0);
+        w.string("after");
+        // Root index
+        w.varint(0);
+
+        let out = translate_commands_767_to_777(&w.data, &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 3); // NOT truncated
+        // Node 0
+        assert_eq!(r.u8().unwrap(), 0x00);
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 2);
+        // Node 1: degraded to brigadier:string (5) SINGLE_WORD (0)
+        assert_eq!(r.u8().unwrap(), 0x02);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.string(64).unwrap(), "path");
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.varint().unwrap(), 0);
+        // Node 2: preserved intact
+        assert_eq!(r.u8().unwrap(), 0x01);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.string(64).unwrap(), "after");
+        // Root index
         assert_eq!(r.varint().unwrap(), 0);
         assert_eq!(r.remaining(), 0);
     }

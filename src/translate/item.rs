@@ -885,6 +885,69 @@ fn skip_builtin_modded_data_component(name: &str, rest: &[u8]) -> Option<usize> 
         }
         // Create 6.0.x: `StreamCodec.unit(Unit.INSTANCE)` (0 bytes)
         "create:sand_paper_jei" | "create:clipboard_read_only" => {}
+        // Sophisticated Core 1.21.1 (`ModCoreDataComponents`): `CustomData.STREAM_CODEC` (network NBT compound)
+        "sophisticatedcore:render_info_tag" => {
+            let _ = read_nbt_raw(&mut sub).ok()?;
+        }
+        // Sophisticated Core 1.21.1: `UUIDUtil.STREAM_CODEC` (16-byte UUID)
+        "sophisticatedcore:storage_uuid" => {
+            let _ = sub.uuid().ok()?;
+        }
+        // Sophisticated Core 1.21.1: `ByteBufCodecs.INT` (4-byte big-endian i32)
+        "sophisticatedcore:number_of_inventory_slots"
+        | "sophisticatedcore:number_of_upgrade_slots"
+        | "sophisticatedcore:main_color"
+        | "sophisticatedcore:accent_color"
+        | "sophisticatedcore:open_tab_id"
+        | "sophisticatedcore:energy_stored"
+        | "sophisticatedcore:burn_time_total"
+        | "sophisticatedcore:cook_time_total"
+        | "sophisticatedcore:level"
+        | "sophisticatedcore:levels_to_store"
+        | "sophisticatedcore:levels_to_take"
+        | "sophisticatedcore:disc_slot_active" => {
+            let _ = sub.i32().ok()?;
+        }
+        // Sophisticated Core 1.21.1: `ByteBufCodecs.VAR_LONG`
+        "sophisticatedcore:linked_storage_render_revision"
+        | "sophisticatedcore:burn_time_finish"
+        | "sophisticatedcore:cook_time_finish"
+        | "sophisticatedcore:disc_finish_time" => {
+            let _ = sub.varlong().ok()?;
+        }
+        // Sophisticated Core 1.21.1: `ByteBufCodecs.FLOAT` (4-byte big-endian f32)
+        "sophisticatedcore:stored_xp" => {
+            let _ = sub.f32().ok()?;
+        }
+        // Sophisticated Core 1.21.1: `ResourceLocation.STREAM_CODEC` (UTF-8 string)
+        "sophisticatedcore:recipe_id" => {
+            let _ = sub.string(32767).ok()?;
+        }
+        // Sophisticated Core 1.21.1: `ByteBufCodecs.BOOL` (1-byte bool)
+        "sophisticatedcore:linked_storage_primary_endpoint"
+        | "sophisticatedcore:shift_click_into_storage"
+        | "sophisticatedcore:refill_crafting_grid"
+        | "sophisticatedcore:refill_input"
+        | "sophisticatedcore:compact_non_uncraftable"
+        | "sophisticatedcore:should_work_in_gui"
+        | "sophisticatedcore:is_cooking"
+        | "sophisticatedcore:feed_immediately_when_hurt"
+        | "sophisticatedcore:is_playing"
+        | "sophisticatedcore:pickup_items"
+        | "sophisticatedcore:pickup_xp"
+        | "sophisticatedcore:is_input"
+        | "sophisticatedcore:interact_with_hand"
+        | "sophisticatedcore:interact_with_world"
+        | "sophisticatedcore:interact_with_fluid_handler"
+        | "sophisticatedcore:should_void_overflow"
+        | "sophisticatedcore:mend_items"
+        | "sophisticatedcore:enabled"
+        | "sophisticatedcore:shuffle"
+        | "sophisticatedcore:match_all_effects"
+        | "sophisticatedcore:match_effect_duration"
+        | "sophisticatedcore:match_effect_amplifier" => {
+            let _ = sub.bool().ok()?;
+        }
         _ => return None,
     }
     Some(rest.len() - sub.remaining())
@@ -3212,6 +3275,55 @@ mod tests {
         assert_eq!(r1.varint().unwrap(), 0);
         assert_eq!(r1.varint().unwrap(), 0);
         assert_eq!(r1.remaining(), 0);
+    }
+
+
+    #[test]
+    fn skips_sophisticatedcore_render_info_tag_and_primitives_without_truncating_slots() {
+        let mut remap = RemapTable::new();
+        remap.record_data_component_type(84, "sophisticatedcore:render_info_tag".to_string());
+        remap.record_data_component_type(85, "sophisticatedcore:storage_uuid".to_string());
+        remap.record_data_component_type(
+            86,
+            "sophisticatedcore:number_of_inventory_slots".to_string(),
+        );
+        let reg = BridgeRegistry::default();
+
+        // Slot 0: stone with sophisticatedcore:render_info_tag (NBT), storage_uuid (UUID),
+        // and number_of_inventory_slots (i32). Slot 1: second item that must NOT be truncated!
+        let mut src = Writer::new();
+        src.varint(1); // count
+        src.varint(1); // minecraft:stone
+        src.varint(3); // 3 added components
+        src.varint(0); // 0 removed
+        // 84: render_info_tag (nameless network compound: TAG_Compound(10), TAG_End(0))
+        src.varint(84);
+        src.u8(10);
+        src.u8(0);
+        // 85: storage_uuid (16-byte UUID)
+        src.varint(85);
+        src.uuid(0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210);
+        // 86: number_of_inventory_slots (4-byte i32)
+        src.varint(86);
+        src.i32(27);
+        // Slot 1: stone x2
+        src.varint(2);
+        src.varint(1);
+        src.varint(0);
+        src.varint(0);
+
+        let mut r = Reader::new(&src.data);
+        let mut out0 = Writer::new();
+        let ok0 = translate_slot_767_to_777(&mut r, &mut out0, &remap, &reg).unwrap();
+        assert!(ok0);
+
+        let mut out1 = Writer::new();
+        let ok1 = translate_slot_767_to_777(&mut r, &mut out1, &remap, &reg).unwrap();
+        assert!(ok1);
+        assert_eq!(r.remaining(), 0);
+
+        let mut r1 = Reader::new(&out1.data);
+        assert_eq!(r1.varint().unwrap(), 2); // count preserved on subsequent slot
     }
 
 }

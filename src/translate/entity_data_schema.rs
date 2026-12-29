@@ -1,13 +1,15 @@
 //! Vanilla `26.3` (`777`) and `26.4.1` (`779`) `SynchedEntityData` serializer schemas,
-//! indexed by canonical `1.21.1` (`767`) `minecraft:entity_type` ID (`0..=129`).
+//! indexed by canonical `26.3` (`777`) `minecraft:entity_type` ID (`0..=160`).
 //!
 //! Used by [`super::entity_data`] to validate translated `(index_777, ser_777)` entries
 //! before forwarding `SET_ENTITY_DATA`, preventing client disconnects on mod-injected
-//! Mixin data slots or unmapped protocol deltas.
+//! Mixin data slots, post-1.21.1 `minecraft:*` backport entities, or unmapped protocol deltas.
 
 use crate::target::TargetKind;
+use crate::vanilla_map::canonical_vanilla_entity_767_to_777;
+use crate::vanilla_registries::canonical_entity_name_to_777;
 
-/// Canonical `767` entity IDs whose `779` (`26.4.1`) schema differs from `777` (`26.3`)
+/// Canonical `777` entity IDs whose `779` (`26.4.1`) schema differs from `777` (`26.3`)
 /// due to `Zombie::DATA_FROSTBITE_CONVERSION_ID` (`BOOLEAN = 8`) inserted at index 19.
 const ZOMBIE_779: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 1, 8, 8];
 const ZOMBIE_VILLAGER_779: &[i32] = &[
@@ -15,303 +17,430 @@ const ZOMBIE_VILLAGER_779: &[i32] = &[
 ];
 
 const BASE: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1];
+const BOAT: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 1, 1, 3, 8, 8, 1];
+const ITEM_PROJECTILE: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 7];
+const MINECART: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 1, 1, 3, 15, 1];
 const MOB: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0];
 const MOB_BYTE: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 0];
 const MOB_INT: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 1];
 const MOB_BOOL: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8];
-const MOB_BOOL_INT: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 1];
 const SPELLCASTER: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 0];
+const MOB_BOOL_INT: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 1];
 const AGEABLE: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8];
 const AGEABLE_BYTE: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 0];
 const AGEABLE_INT: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 1];
 const AGEABLE_BOOL: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 8];
 const AGEABLE_BOOL2: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 8, 8];
 const CHESTED_HORSE: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 0, 8];
+const CAMEL: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 0, 8, 2];
 const LLAMA: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 0, 8, 1, 1];
 const ZOMBIE: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 1, 8];
-const BOAT: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 1, 1, 3, 8, 8, 1];
-const MINECART: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 1, 1, 3, 15, 1];
-const ITEM_PROJECTILE: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 7];
 const ITEM_FRAME: &[i32] = &[0, 1, 6, 8, 8, 8, 20, 1, 12, 7, 1];
 
-/// Expected `777` (`26.3`) serializer IDs per slot index, indexed by canonical `767` entity ID.
-const SCHEMA_777_BY_ENTITY_767: [&[i32]; 130] = [
-    // 0: minecraft:allay
+/// Expected `777` (`26.3`) serializer IDs per slot index, indexed by canonical `777` entity ID.
+const SCHEMA_777_BY_ENTITY_777: [&[i32]; 161] = [
+    // 0: minecraft:acacia_boat
+    BOAT,
+    // 1: minecraft:acacia_chest_boat
+    BOAT,
+    // 2: minecraft:allay
     AGEABLE,
-    // 1: minecraft:area_effect_cloud
+    // 3: minecraft:area_effect_cloud
     &[0, 1, 6, 8, 8, 8, 20, 1, 3, 8, 16],
-    // 2: minecraft:armadillo
+    // 4: minecraft:armadillo
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 36],
-    // 3: minecraft:armor_stand
+    // 5: minecraft:armor_stand
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 9, 9, 9, 9, 9, 9],
-    // 4: minecraft:arrow
+    // 6: minecraft:arrow
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 0, 8, 1],
-    // 5: minecraft:axolotl
+    // 7: minecraft:axolotl
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 1, 8, 8],
-    // 6: minecraft:bat
+    // 8: minecraft:bamboo_chest_raft
+    BOAT,
+    // 9: minecraft:bamboo_raft
+    BOAT,
+    // 10: minecraft:bat
     MOB_BYTE,
-    // 7: minecraft:bee
+    // 11: minecraft:bee
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 0, 2],
-    // 8: minecraft:blaze
+    // 12: minecraft:birch_boat
+    BOAT,
+    // 13: minecraft:birch_chest_boat
+    BOAT,
+    // 14: minecraft:blaze
     MOB_BYTE,
-    // 9: minecraft:block_display
+    // 15: minecraft:block_display
     &[0, 1, 6, 8, 8, 8, 20, 1, 1, 1, 1, 39, 39, 40, 40, 0, 1, 3, 3, 3, 3, 3, 1, 14],
-    // 10: minecraft:boat
-    BOAT,
-    // 11: minecraft:bogged
+    // 16: minecraft:bogged
     MOB_BOOL,
-    // 12: minecraft:breeze
+    // 17: minecraft:breeze
     MOB,
-    // 13: minecraft:breeze_wind_charge
+    // 18: minecraft:breeze_wind_charge
     BASE,
-    // 14: minecraft:camel
-    &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 0, 8, 2],
-    // 15: minecraft:cat
+    // 19: minecraft:camel
+    CAMEL,
+    // 20: minecraft:camel_husk
+    CAMEL,
+    // 21: minecraft:cat
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 0, 13, 21, 8, 8, 1, 22],
-    // 16: minecraft:cave_spider
+    // 22: minecraft:cave_spider
     MOB_BYTE,
-    // 17: minecraft:chest_boat
+    // 23: minecraft:cherry_boat
     BOAT,
-    // 18: minecraft:chest_minecart
+    // 24: minecraft:cherry_chest_boat
+    BOAT,
+    // 25: minecraft:chest_minecart
     MINECART,
-    // 19: minecraft:chicken
+    // 26: minecraft:chicken
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 30, 31],
-    // 20: minecraft:cod
+    // 27: minecraft:cod
     MOB_BOOL,
-    // 21: minecraft:command_block_minecart
+    // 28: minecraft:copper_golem
+    &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 38, 37],
+    // 29: minecraft:command_block_minecart
     &[0, 1, 6, 8, 8, 8, 20, 1, 1, 1, 3, 15, 1, 4, 5],
-    // 22: minecraft:cow
+    // 30: minecraft:cow
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 23, 24],
-    // 23: minecraft:creeper
+    // 31: minecraft:creaking
+    &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 8, 11],
+    // 32: minecraft:creeper
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 1, 8, 8],
-    // 24: minecraft:dolphin
+    // 33: minecraft:cushion
+    &[0, 1, 6, 8, 8, 8, 20, 1, 43],
+    // 34: minecraft:dark_oak_boat
+    BOAT,
+    // 35: minecraft:dark_oak_chest_boat
+    BOAT,
+    // 36: minecraft:dolphin
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 8, 1],
-    // 25: minecraft:donkey
+    // 37: minecraft:donkey
     CHESTED_HORSE,
-    // 26: minecraft:dragon_fireball
+    // 38: minecraft:dragon_fireball
     BASE,
-    // 27: minecraft:drowned
+    // 39: minecraft:drowned
     ZOMBIE,
-    // 28: minecraft:egg
+    // 40: minecraft:egg
     ITEM_PROJECTILE,
-    // 29: minecraft:elder_guardian
+    // 41: minecraft:elder_guardian
     MOB_BOOL_INT,
-    // 30: minecraft:end_crystal
-    &[0, 1, 6, 8, 8, 8, 20, 1, 11, 8],
-    // 31: minecraft:ender_dragon
-    MOB_INT,
-    // 32: minecraft:ender_pearl
-    ITEM_PROJECTILE,
-    // 33: minecraft:enderman
+    // 42: minecraft:enderman
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 15, 8, 8],
-    // 34: minecraft:endermite
+    // 43: minecraft:endermite
     MOB,
-    // 35: minecraft:evoker
-    SPELLCASTER,
-    // 36: minecraft:evoker_fangs
-    BASE,
-    // 37: minecraft:experience_bottle
+    // 44: minecraft:ender_dragon
+    MOB_INT,
+    // 45: minecraft:ender_pearl
     ITEM_PROJECTILE,
-    // 38: minecraft:experience_orb
+    // 46: minecraft:end_crystal
+    &[0, 1, 6, 8, 8, 8, 20, 1, 11, 8],
+    // 47: minecraft:evoker
+    SPELLCASTER,
+    // 48: minecraft:evoker_fangs
+    BASE,
+    // 49: minecraft:experience_bottle
+    ITEM_PROJECTILE,
+    // 50: minecraft:experience_orb
     &[0, 1, 6, 8, 8, 8, 20, 1, 1],
-    // 39: minecraft:eye_of_ender
+    // 51: minecraft:eye_of_ender
     ITEM_PROJECTILE,
-    // 40: minecraft:falling_block
+    // 52: minecraft:falling_block
     &[0, 1, 6, 8, 8, 8, 20, 1, 10],
-    // 41: minecraft:firework_rocket
+    // 53: minecraft:fireball
+    ITEM_PROJECTILE,
+    // 54: minecraft:firework_rocket
     &[0, 1, 6, 8, 8, 8, 20, 1, 7, 19, 8],
-    // 42: minecraft:fox
+    // 55: minecraft:fox
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 1, 0, 13, 13],
-    // 43: minecraft:frog
+    // 56: minecraft:frog
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 27, 19],
-    // 44: minecraft:furnace_minecart
+    // 57: minecraft:furnace_minecart
     &[0, 1, 6, 8, 8, 8, 20, 1, 1, 1, 3, 15, 1, 8],
-    // 45: minecraft:ghast
+    // 58: minecraft:ghast
     MOB_BOOL,
-    // 46: minecraft:giant
+    // 59: minecraft:happy_ghast
+    AGEABLE_BOOL2,
+    // 60: minecraft:giant
     MOB,
-    // 47: minecraft:glow_item_frame
+    // 61: minecraft:glow_item_frame
     ITEM_FRAME,
-    // 48: minecraft:glow_squid
+    // 62: minecraft:glow_squid
     AGEABLE_INT,
-    // 49: minecraft:goat
+    // 63: minecraft:goat
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 8, 8, 8],
-    // 50: minecraft:guardian
+    // 64: minecraft:guardian
     MOB_BOOL_INT,
-    // 51: minecraft:hoglin
+    // 65: minecraft:hoglin
     AGEABLE_BOOL,
-    // 52: minecraft:hopper_minecart
+    // 66: minecraft:hopper_minecart
     MINECART,
-    // 53: minecraft:horse
+    // 67: minecraft:horse
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 0, 1],
-    // 54: minecraft:husk
+    // 68: minecraft:husk
     ZOMBIE,
-    // 55: minecraft:illusioner
+    // 69: minecraft:illusioner
     SPELLCASTER,
-    // 56: minecraft:interaction
+    // 70: minecraft:interaction
     &[0, 1, 6, 8, 8, 8, 20, 1, 3, 3, 8],
-    // 57: minecraft:iron_golem
+    // 71: minecraft:iron_golem
     MOB_BYTE,
-    // 58: minecraft:item
+    // 72: minecraft:item
     ITEM_PROJECTILE,
-    // 59: minecraft:item_display
+    // 73: minecraft:item_display
     &[0, 1, 6, 8, 8, 8, 20, 1, 1, 1, 1, 39, 39, 40, 40, 0, 1, 3, 3, 3, 3, 3, 1, 7, 0],
-    // 60: minecraft:item_frame
+    // 74: minecraft:item_frame
     ITEM_FRAME,
-    // 61: minecraft:ominous_item_spawner
-    ITEM_PROJECTILE,
-    // 62: minecraft:fireball
-    ITEM_PROJECTILE,
-    // 63: minecraft:leash_knot
+    // 75: minecraft:jungle_boat
+    BOAT,
+    // 76: minecraft:jungle_chest_boat
+    BOAT,
+    // 77: minecraft:leash_knot
     BASE,
-    // 64: minecraft:lightning_bolt
+    // 78: minecraft:lightning_bolt
     BASE,
-    // 65: minecraft:llama
+    // 79: minecraft:llama
     LLAMA,
-    // 66: minecraft:llama_spit
+    // 80: minecraft:llama_spit
     BASE,
-    // 67: minecraft:magma_cube
+    // 81: minecraft:magma_cube
     AGEABLE_INT,
-    // 68: minecraft:marker
+    // 82: minecraft:mangrove_boat
+    BOAT,
+    // 83: minecraft:mangrove_chest_boat
+    BOAT,
+    // 84: minecraft:mannequin
+    &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 42, 0, 41, 8, 6],
+    // 85: minecraft:marker
     BASE,
-    // 69: minecraft:minecart
+    // 86: minecraft:minecart
     MINECART,
-    // 70: minecraft:mooshroom
+    // 87: minecraft:mooshroom
     AGEABLE_INT,
-    // 71: minecraft:mule
+    // 88: minecraft:mule
     CHESTED_HORSE,
-    // 72: minecraft:ocelot
+    // 89: minecraft:nautilus
+    &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 0, 13, 8],
+    // 90: minecraft:oak_boat
+    BOAT,
+    // 91: minecraft:oak_chest_boat
+    BOAT,
+    // 92: minecraft:ocelot
     AGEABLE_BOOL,
-    // 73: minecraft:painting
+    // 93: minecraft:ominous_item_spawner
+    ITEM_PROJECTILE,
+    // 94: minecraft:painting
     &[0, 1, 6, 8, 8, 8, 20, 1, 12, 34],
-    // 74: minecraft:panda
+    // 95: minecraft:pale_oak_boat
+    BOAT,
+    // 96: minecraft:pale_oak_chest_boat
+    BOAT,
+    // 97: minecraft:panda
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 1, 1, 1, 0, 0, 0],
-    // 75: minecraft:parrot
+    // 98: minecraft:parched
+    MOB,
+    // 99: minecraft:parrot
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 0, 13, 1],
-    // 76: minecraft:phantom
+    // 100: minecraft:phantom
     MOB_INT,
-    // 77: minecraft:pig
+    // 101: minecraft:pig
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 1, 28, 29],
-    // 78: minecraft:piglin
+    // 102: minecraft:piglin
     AGEABLE_BOOL2,
-    // 79: minecraft:piglin_brute
+    // 103: minecraft:piglin_brute
     MOB_BOOL,
-    // 80: minecraft:pillager
+    // 104: minecraft:pillager
     AGEABLE,
-    // 81: minecraft:polar_bear
+    // 105: minecraft:polar_bear
     AGEABLE_BOOL,
-    // 82: minecraft:potion
+    // 106: minecraft:poplar_boat
+    BOAT,
+    // 107: minecraft:poplar_chest_boat
+    BOAT,
+    // 108: minecraft:splash_potion
     ITEM_PROJECTILE,
-    // 83: minecraft:pufferfish
+    // 109: minecraft:lingering_potion
+    ITEM_PROJECTILE,
+    // 110: minecraft:pufferfish
     MOB_BOOL_INT,
-    // 84: minecraft:rabbit
+    // 111: minecraft:rabbit
     AGEABLE_INT,
-    // 85: minecraft:ravager
+    // 112: minecraft:ravager
     MOB_BOOL,
-    // 86: minecraft:salmon
+    // 113: minecraft:salmon
     MOB_BOOL_INT,
-    // 87: minecraft:sheep
+    // 114: minecraft:sheep
     AGEABLE_BYTE,
-    // 88: minecraft:shulker
+    // 115: minecraft:shulker
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 12, 0, 0],
-    // 89: minecraft:shulker_bullet
+    // 116: minecraft:shulker_bullet
     BASE,
-    // 90: minecraft:silverfish
+    // 117: minecraft:silverfish
     MOB,
-    // 91: minecraft:skeleton
+    // 118: minecraft:skeleton
     MOB_BOOL,
-    // 92: minecraft:skeleton_horse
+    // 119: minecraft:skeleton_horse
     AGEABLE_BYTE,
-    // 93: minecraft:slime
+    // 120: minecraft:slime
     AGEABLE_INT,
-    // 94: minecraft:small_fireball
+    // 121: minecraft:small_fireball
     ITEM_PROJECTILE,
-    // 95: minecraft:sniffer
+    // 122: minecraft:sniffer
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 35, 1],
-    // 96: minecraft:snow_golem
-    MOB_BYTE,
-    // 97: minecraft:snowball
+    // 123: minecraft:snowball
     ITEM_PROJECTILE,
-    // 98: minecraft:spawner_minecart
+    // 124: minecraft:snow_golem
+    MOB_BYTE,
+    // 125: minecraft:spawner_minecart
     MINECART,
-    // 99: minecraft:spectral_arrow
+    // 126: minecraft:spectral_arrow
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 0, 8],
-    // 100: minecraft:spider
+    // 127: minecraft:spider
     MOB_BYTE,
-    // 101: minecraft:squid
+    // 128: minecraft:spruce_boat
+    BOAT,
+    // 129: minecraft:spruce_chest_boat
+    BOAT,
+    // 130: minecraft:squid
     AGEABLE,
-    // 102: minecraft:stray
+    // 131: minecraft:stray
     MOB,
-    // 103: minecraft:strider
+    // 132: minecraft:strider
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 1, 8],
-    // 104: minecraft:tadpole
+    // 133: minecraft:sulfur_cube
+    &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 1, 1, 8],
+    // 134: minecraft:tadpole
     AGEABLE,
-    // 105: minecraft:text_display
+    // 135: minecraft:text_display
     &[0, 1, 6, 8, 8, 8, 20, 1, 1, 1, 1, 39, 39, 40, 40, 0, 1, 3, 3, 3, 3, 3, 1, 5, 1, 1, 0, 0],
-    // 106: minecraft:tnt
+    // 136: minecraft:tnt
     &[0, 1, 6, 8, 8, 8, 20, 1, 1, 14],
-    // 107: minecraft:tnt_minecart
+    // 137: minecraft:tnt_minecart
     MINECART,
-    // 108: minecraft:trader_llama
+    // 138: minecraft:trader_llama
     LLAMA,
-    // 109: minecraft:trident
+    // 139: minecraft:trident
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 0, 8, 0, 8],
-    // 110: minecraft:tropical_fish
+    // 140: minecraft:tropical_fish
     MOB_BOOL_INT,
-    // 111: minecraft:turtle
+    // 141: minecraft:turtle
     AGEABLE_BOOL2,
-    // 112: minecraft:vex
+    // 142: minecraft:vex
     MOB_BYTE,
-    // 113: minecraft:villager
+    // 143: minecraft:villager
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 1, 18, 8],
-    // 114: minecraft:vindicator
+    // 144: minecraft:vindicator
     MOB_BOOL,
-    // 115: minecraft:wandering_trader
+    // 145: minecraft:wandering_trader
     AGEABLE_INT,
-    // 116: minecraft:warden
+    // 146: minecraft:warden
     MOB_INT,
-    // 117: minecraft:wind_charge
+    // 147: minecraft:wind_charge
     BASE,
-    // 118: minecraft:witch
+    // 148: minecraft:witch
     AGEABLE,
-    // 119: minecraft:wither
+    // 149: minecraft:wither
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 1, 1, 1, 1],
-    // 120: minecraft:wither_skeleton
+    // 150: minecraft:wither_skeleton
     MOB,
-    // 121: minecraft:wither_skull
+    // 151: minecraft:wither_skull
     &[0, 1, 6, 8, 8, 8, 20, 1, 8],
-    // 122: minecraft:wolf
+    // 152: minecraft:wolf
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 0, 13, 8, 1, 2, 25, 26],
-    // 123: minecraft:zoglin
+    // 153: minecraft:zoglin
     MOB_BOOL,
-    // 124: minecraft:zombie
+    // 154: minecraft:zombie
     ZOMBIE,
-    // 125: minecraft:zombie_horse
+    // 155: minecraft:zombie_horse
     AGEABLE_BYTE,
-    // 126: minecraft:zombie_villager
+    // 156: minecraft:zombie_nautilus
+    &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 8, 0, 13, 8, 32],
+    // 157: minecraft:zombie_villager
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 0, 8, 1, 8, 8, 18, 8],
-    // 127: minecraft:zombified_piglin
+    // 158: minecraft:zombified_piglin
     ZOMBIE,
-    // 128: minecraft:player
+    // 159: minecraft:player
     &[0, 1, 6, 8, 8, 8, 20, 1, 0, 3, 17, 8, 1, 1, 11, 42, 0, 3, 1, 19, 19],
-    // 129: minecraft:fishing_bobber
+    // 160: minecraft:fishing_bobber
     &[0, 1, 6, 8, 8, 8, 20, 1, 1, 8],
+
 ];
 
-/// Return the expected target serializer slice for a canonical vanilla `767` entity ID.
-pub(crate) fn schema_for_canonical_entity_767(
-    canonical_entity_767: i32,
-    target: TargetKind,
-) -> Option<&'static [i32]> {
+/// Return the expected target serializer schema (`index -> ser_777`) for a canonical `777`
+/// (`26.3`) `minecraft:entity_type` ID (`0..=160`), accounting for Horizon `26.4.1` (`779`)
+/// schema differences where applicable.
+#[inline]
+pub(crate) fn schema_for_entity_777(entity_777: i32, target: TargetKind) -> Option<&'static [i32]> {
     if target.is_horizon_779() {
-        match canonical_entity_767 {
-            // drowned, husk, zombie, zombified_piglin
-            27 | 54 | 124 | 127 => return Some(ZOMBIE_779),
-            // zombie_villager
-            126 => return Some(ZOMBIE_VILLAGER_779),
+        match entity_777 {
+            // drowned (39), husk (68), zombie (154), zombified_piglin (158)
+            39 | 68 | 154 | 158 => return Some(ZOMBIE_779),
+            // zombie_villager (157)
+            157 => return Some(ZOMBIE_VILLAGER_779),
             _ => {}
         }
     }
-    let idx = usize::try_from(canonical_entity_767).ok()?;
-    SCHEMA_777_BY_ENTITY_767.get(idx).copied()
+    let idx = usize::try_from(entity_777).ok()?;
+    SCHEMA_777_BY_ENTITY_777.get(idx).copied()
+}
+
+/// Return the expected target serializer schema for a vanilla `minecraft:*` entity name
+/// (including post-1.21.1 entities such as `minecraft:happy_ghast`, `minecraft:creaking`,
+/// `minecraft:nautilus`, `minecraft:copper_golem`, `minecraft:pale_oak_boat`, etc.).
+#[inline]
+pub(crate) fn schema_for_entity_name(name: &str, target: TargetKind) -> Option<&'static [i32]> {
+    let entity_777 = canonical_entity_name_to_777(name)?;
+    schema_for_entity_777(entity_777, target)
+}
+
+/// Return the expected target serializer schema (`index -> ser_777`) for a canonical `767`
+/// (`1.21.1`) `minecraft:entity_type` ID (`0..=129`).
+#[inline]
+pub(crate) fn schema_for_canonical_entity_767(
+    canonical_767: i32,
+    target: TargetKind,
+) -> Option<&'static [i32]> {
+    let entity_777 = canonical_vanilla_entity_767_to_777(canonical_767)?;
+    schema_for_entity_777(entity_777, target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_161_entities_have_valid_base_schema() {
+        for id in 0..161 {
+            let schema = schema_for_entity_777(id, TargetKind::Sunrise777)
+                .unwrap_or_else(|| panic!("missing 777 schema for id {id}"));
+            assert!(schema.len() >= BASE.len());
+            assert_eq!(&schema[..BASE.len()], BASE);
+        }
+    }
+
+    #[test]
+    fn all_130_vanilla_767_entities_resolve_to_schema() {
+        for id in 0..130 {
+            let schema = schema_for_canonical_entity_767(id, TargetKind::Sunrise777)
+                .unwrap_or_else(|| panic!("missing schema for 767 entity {id}"));
+            assert!(schema.len() >= BASE.len());
+            assert_eq!(&schema[..BASE.len()], BASE);
+        }
+    }
+
+    #[test]
+    fn post_1_21_1_minecraft_entities_resolve_by_name() {
+        for name in [
+            "minecraft:happy_ghast",
+            "minecraft:creaking",
+            "minecraft:nautilus",
+            "minecraft:zombie_nautilus",
+            "minecraft:copper_golem",
+            "minecraft:camel_husk",
+            "minecraft:parched",
+            "minecraft:pale_oak_boat",
+        ] {
+            let schema = schema_for_entity_name(name, TargetKind::Sunrise777)
+                .unwrap_or_else(|| panic!("missing schema for {name}"));
+            assert!(schema.len() >= BASE.len());
+        }
+    }
 }
