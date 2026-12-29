@@ -6,8 +6,8 @@
 //! Mixin data slots, post-1.21.1 `minecraft:*` backport entities, or unmapped protocol deltas.
 
 use crate::target::TargetKind;
-use crate::vanilla_map::map_vanilla_entity_767_to_777;
-use crate::vanilla_registries::vanilla_entity_name_to_777;
+use crate::vanilla_map::canonical_vanilla_entity_767_to_777;
+use crate::vanilla_registries::canonical_entity_name_to_777;
 
 /// Canonical `777` entity IDs whose `779` (`26.4.1`) schema differs from `777` (`26.3`)
 /// due to `Zombie::DATA_FROSTBITE_CONVERSION_ID` (`BOOLEAN = 8`) inserted at index 19.
@@ -387,7 +387,7 @@ pub(crate) fn schema_for_entity_777(entity_777: i32, target: TargetKind) -> Opti
 /// `minecraft:nautilus`, `minecraft:copper_golem`, `minecraft:pale_oak_boat`, etc.).
 #[inline]
 pub(crate) fn schema_for_entity_name(name: &str, target: TargetKind) -> Option<&'static [i32]> {
-    let entity_777 = vanilla_entity_name_to_777(name)?;
+    let entity_777 = canonical_entity_name_to_777(name)?;
     schema_for_entity_777(entity_777, target)
 }
 
@@ -398,7 +398,7 @@ pub(crate) fn schema_for_canonical_entity_767(
     canonical_767: i32,
     target: TargetKind,
 ) -> Option<&'static [i32]> {
-    let entity_777 = map_vanilla_entity_767_to_777(canonical_767)?;
+    let entity_777 = canonical_vanilla_entity_767_to_777(canonical_767)?;
     schema_for_entity_777(entity_777, target)
 }
 

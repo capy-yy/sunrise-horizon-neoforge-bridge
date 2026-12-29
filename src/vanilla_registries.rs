@@ -2233,6 +2233,23 @@ const ENTITY_NAME_TO_777: &[(&str, i32)] = &[
     ("zombie_villager", 157), ("zombified_piglin", 158),
 ];
 
+/// Look up the static canonical `26.3` (`777`) entity type ID (`0..=160`) by name
+/// (`minecraft:...` or bare), ignoring runtime `registries.json` wire-ID overrides.
+/// Handles the `1.21.1` renames `boat` -> `oak_boat`, `chest_boat` -> `oak_chest_boat`,
+/// and `potion` -> `splash_potion`.
+#[inline]
+pub(crate) fn canonical_entity_name_to_777(name: &str) -> Option<i32> {
+    let path = strip_minecraft_prefix(name)?;
+    let path = match path {
+        "boat" => "oak_boat",
+        "chest_boat" => "oak_chest_boat",
+        "potion" => "splash_potion",
+        other => other,
+    };
+    let idx = ENTITY_NAME_TO_777.binary_search_by_key(&path, |&(k, _)| k).ok()?;
+    Some(ENTITY_NAME_TO_777[idx].1)
+}
+
 /// Look up a vanilla Sunrise `26.3` (`777`) entity type ID by name (`minecraft:...` or bare).
 /// Handles the `1.21.1` renames `boat` -> `oak_boat`, `chest_boat` -> `oak_chest_boat`,
 /// and `potion` -> `splash_potion`.

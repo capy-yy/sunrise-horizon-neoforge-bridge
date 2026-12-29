@@ -2679,11 +2679,11 @@ fn translate_add_entity_with_info(
     } else {
         remap
             .entity_resource_name(entity_type)
-            .and_then(|name| crate::vanilla_registries::vanilla_entity_name_to_777(&name))
+            .and_then(|name| crate::vanilla_registries::canonical_entity_name_to_777(&name))
             .or_else(|| {
                 remap
                     .canonical_vanilla_entity_767(entity_type)
-                    .and_then(crate::vanilla_map::map_vanilla_entity_767_to_777)
+                    .and_then(crate::vanilla_map::canonical_vanilla_entity_767_to_777)
             })
     };
     Ok(Some((
@@ -7269,6 +7269,69 @@ mod tests {
         assert!(r.bool().unwrap());
         assert_eq!(r.u8().unwrap(), 0xFF);
         assert_eq!(r.remaining(), 0);
+    }
+
+
+    #[test]
+    fn runtime_entity_id_overrides_do_not_corrupt_canonical_schema_validation() {
+        let _guard = crate::vanilla_registries::RuntimeRegistriesTestGuard::new();
+        for runtime_zombie_id in [156i32, 9102i32] {
+            let json = format!(
+                r#"{{ "minecraft:entity_type": {{ "entries": {{ "minecraft:zombie": {{ "protocol_id": {runtime_zombie_id} }} }} }} }}"#
+            );
+            crate::api::load_sunrise_registries_json_str(&json).expect("valid registries json");
+
+            let mut ctx = ConnectionTranslator::new(UpstreamTarget {
+                host: "test".into(),
+                port: 25565,
+            });
+            let reg = BridgeRegistry::default();
+
+            // Spawn vanilla 767 zombie (id 124). Emitted ADD_ENTITY carries runtime wire ID,
+            // while entity_target_types tracks static canonical 777 ID 154.
+            let mut add = Writer::new();
+            add.varint(901);
+            add.uuid(0xAABB_CCDD_EEFF_0011_2233_4455_6677_8899);
+            add.varint(124); // minecraft:zombie in 767
+            add.f64(0.0);
+            add.f64(64.0);
+            add.f64(0.0);
+            add.u8(0);
+            add.u8(0);
+            add.u8(0);
+            add.varint(0);
+            add.i16(0);
+            add.i16(0);
+            add.i16(0);
+            let add_act = translate_s2c(&mut ctx, s2c_767::ADD_ENTITY, &add.data, &reg).unwrap();
+            let mut ar = Reader::new(&add_act.forward[0].1);
+            assert_eq!(ar.varint().unwrap(), 901);
+            let _ = ar.uuid().unwrap();
+            assert_eq!(ar.varint().unwrap(), runtime_zombie_id);
+            assert_eq!(ctx.entity_target_types.get(&901), Some(&154));
+
+            // Zombie 777 schema: index 17 is INT (1), index 19 is out of range (len 19).
+            // (zombie_nautilus at 156 has OPTIONAL_LIVING_ENTITY_REFERENCE (13) at index 19.)
+            let mut meta = Writer::new();
+            meta.varint(901);
+            meta.u8(17);
+            meta.varint(1); // INT (valid for zombie)
+            meta.varint(0);
+            meta.u8(19);
+            meta.varint(13); // OPTIONAL_UUID / OPTIONAL_LIVING_ENTITY_REFERENCE (invalid for zombie)
+            meta.bool(false);
+            meta.u8(0xFF);
+
+            let meta_act =
+                translate_s2c(&mut ctx, s2c_767::SET_ENTITY_DATA, &meta.data, &reg).unwrap();
+            let mut mr = Reader::new(&meta_act.forward[0].1);
+            assert_eq!(mr.varint().unwrap(), 901);
+            assert_eq!(mr.u8().unwrap(), 17);
+            assert_eq!(mr.varint().unwrap(), 1);
+            assert_eq!(mr.varint().unwrap(), 0);
+            assert_eq!(mr.u8().unwrap(), 0xFF);
+            assert_eq!(mr.remaining(), 0);
+        }
     }
 
 }

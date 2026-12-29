@@ -171,9 +171,16 @@ pub(crate) fn map_vanilla_item_767_for_target(
 /// Returns `None` for negative or modded entity type IDs (`> VANILLA_1_21_1_MAX_ENTITY_ID`).
 #[inline]
 #[allow(dead_code)]
-pub fn map_vanilla_entity_767_to_777(entity_type_id: i32) -> Option<i32> {
+/// Translate a vanilla 1.21.1 (`767`) entity type ID to its static canonical `26.3` (`777`)
+/// ID (`0..=160`), ignoring runtime `registries.json` wire-ID overrides.
+#[inline]
+pub(crate) fn canonical_vanilla_entity_767_to_777(entity_type_id: i32) -> Option<i32> {
     let id = u32::try_from(entity_type_id).ok()?;
-    let mapped = lookup_run(ENTITY_RUNS_767_TO_777, id)? as i32;
+    Some(lookup_run(ENTITY_RUNS_767_TO_777, id)? as i32)
+}
+
+pub fn map_vanilla_entity_767_to_777(entity_type_id: i32) -> Option<i32> {
+    let mapped = canonical_vanilla_entity_767_to_777(entity_type_id)?;
     Some(crate::vanilla_registries::runtime_remap_static_777(
         "entity_type",
         mapped,
