@@ -16,7 +16,7 @@ use crate::wire::{decode_raw_frame, read_raw_frame, write_frame, write_nbt_text,
 
 const NF_SCHEME_PREFIX: &str = "nf://";
 const MAX_PROBED_SERVERS: usize = 64;
-const MAX_PROBED_CHANNELS_PER_SERVER: usize = 256;
+const MAX_PROBED_CHANNELS_PER_SERVER: usize = 4096;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct CompressionState {
