@@ -15,6 +15,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  protocol-tables-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 25 for Mojang data reports
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Cache protocol codegen inputs
+        uses: actions/cache@v4
+        with:
+          path: target/protocol-codegen-cache
+          key: ${{ runner.os }}-protocol-codegen-${{ hashFiles('sunrise-mod.toml', 'horizon/horizon-mod.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-protocol-codegen-
+
+      - name: Verify generated protocol tables are up to date
+        run: python3 scripts/generate_protocol_tables.py --check
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
