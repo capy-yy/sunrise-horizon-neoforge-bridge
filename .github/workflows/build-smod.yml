@@ -67,7 +67,8 @@ jobs:
             .sunrise
             ~/.cache/sunrise-mod
             target
-          key: ${{ runner.os }}-smod-build-${{ hashFiles('rust-toolchain.toml', 'sunrise-mod.toml', 'Cargo.lock') }}
+            replay-tests/sunrise/target
+          key: ${{ runner.os }}-smod-build-${{ hashFiles('rust-toolchain.toml', 'sunrise-mod.toml', 'Cargo.lock', 'replay-tests/sunrise/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-smod-build-
 
@@ -76,6 +77,9 @@ jobs:
 
       - name: Run unit tests
         run: cargo test
+
+      - name: Run Sunrise 777 protocol-decoder replay tests
+        run: cargo test --manifest-path replay-tests/sunrise/Cargo.toml
 
       - name: Upload .smod artifact
         uses: actions/upload-artifact@v4
@@ -141,8 +145,9 @@ jobs:
           path: |
             target/horizon-stage/.horizon
             target/horizon-stage/target
+            replay-tests/horizon/target
             ~/.cache/horizon-mod
-          key: ${{ runner.os }}-hmod-build-${{ hashFiles('rust-toolchain.toml', 'horizon/horizon-mod.toml', 'horizon/Cargo.toml', 'horizon/Cargo.lock') }}
+          key: ${{ runner.os }}-hmod-build-${{ hashFiles('rust-toolchain.toml', 'horizon/horizon-mod.toml', 'horizon/Cargo.toml', 'horizon/Cargo.lock', 'replay-tests/horizon/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-hmod-build-
 
@@ -156,6 +161,9 @@ jobs:
       - name: Run Horizon unit tests
         working-directory: target/horizon-stage
         run: cargo test
+
+      - name: Run Horizon 779 protocol-decoder replay tests
+        run: cargo test --manifest-path replay-tests/horizon/Cargo.toml
 
       - name: Build horizon_neoforge_bridge.hmod
         working-directory: target/horizon-stage

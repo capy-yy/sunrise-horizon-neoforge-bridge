@@ -3,6 +3,7 @@
 /.horizon
 /examples/*/target
 /examples/*/.sunrise
+/replay-tests/*/target
 *.smod
 *.hmod
 /.codegraph/

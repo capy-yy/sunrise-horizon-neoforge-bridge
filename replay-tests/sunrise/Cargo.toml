@@ -1,0 +1,9 @@
+[package]
+name = "sunrise-protocol-replay-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mod-sunrise_neoforge_bridge = { path = "../.." }
+sunrise-protocol = { git = "https://github.com/sunrise-org/sunrise", rev = "814d486a73389a36d02a4e5b1e04e43edd13a439" }
