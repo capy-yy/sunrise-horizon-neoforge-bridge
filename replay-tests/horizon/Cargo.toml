@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-mod-horizon_neoforge_bridge = { path = "../../target/horizon-stage", features = ["replay-harness"] }
+mod-horizon_neoforge_bridge = { path = "../../target/horizon-stage" }
 horizon-protocol = { git = "https://github.com/horizon-rust/horizon", rev = "050b30414bdb49c022cc73e0bcdee6af25f6ea6a" }
 
 [patch.crates-io]

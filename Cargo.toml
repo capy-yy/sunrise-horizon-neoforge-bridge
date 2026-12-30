@@ -9,6 +9,3 @@ exclude = ["horizon/", "scripts/", "replay-tests/"]
 [dependencies]
 sunrise-mod-api = { path = ".sunrise/sdk/api/crates/sunrise-mod-api" }
 miniz_oxide = "0.8"
-
-[features]
-replay-harness = []
