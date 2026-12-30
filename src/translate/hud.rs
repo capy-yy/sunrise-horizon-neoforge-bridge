@@ -86,6 +86,28 @@ const SERIALIZER_777_INT: i32 = 1;
 const END_OF_ENTITY_DATA: u8 = 0xFF;
 /// Fallback `26.3` item ID (`minecraft:stone`) when a `767` advancement icon has `count <= 0`.
 const FALLBACK_ICON_ITEM_777: i32 = 1;
+/// Default vanilla `26.3`/`26.4.1` GUI sprite ID for advancement tab backgrounds.
+const DEFAULT_ADVANCEMENT_BACKGROUND_777: &str = "minecraft:gui/advancements/backgrounds/stone";
+
+/// Translate a `1.21.1` (`767`) `DisplayInfo` background texture path
+/// (e.g. `"minecraft:textures/gui/advancements/backgrounds/stone.png"`) into a
+/// `26.3` (`777`) / `26.4.1` (`779`) `ClientAsset.ResourceTexture` GUI sprite ID
+/// (`"minecraft:gui/advancements/backgrounds/stone"`). Non-vanilla or non-GUI paths
+/// that do not exist in Sunrise/Horizon's GUI sprite atlas fall back to vanilla stone.
+pub fn translate_advancement_background_767_to_777(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (ns, raw_path) = trimmed.split_once(':').unwrap_or(("minecraft", trimmed));
+    if ns != "minecraft" {
+        return DEFAULT_ADVANCEMENT_BACKGROUND_777.to_owned();
+    }
+    let stripped = raw_path.strip_prefix("textures/").unwrap_or(raw_path);
+    let stripped = stripped.strip_suffix(".png").unwrap_or(stripped);
+    if stripped.starts_with("gui/") {
+        format!("minecraft:{stripped}")
+    } else {
+        DEFAULT_ADVANCEMENT_BACKGROUND_777.to_owned()
+    }
+}
 /// Fixed upper 64 bits for deterministic experience-orb UUIDs (RFC 4122 version 4 nibble).
 const XP_ORB_UUID_HIGH: u64 = 0x5E4F_4258_0000_4000;
 /// Variant bit mask (`10xx...`) for deterministic experience-orb UUIDs.
@@ -531,7 +553,8 @@ pub fn translate_update_advancements_767_to_777(
             let flags = r.i32()?;
             entry.i32(flags);
             if flags & 1 != 0 {
-                entry.string(&r.string(MAX_STRING_LEN)?); // background texture ident
+                let raw_bg = r.string(MAX_STRING_LEN)?;
+                entry.string(&translate_advancement_background_767_to_777(&raw_bg));
             }
             (r.f32()?, r.f32()?)
         } else {
@@ -1187,7 +1210,7 @@ mod tests {
         assert_eq!(r.i32().unwrap(), 0b011);
         assert_eq!(
             r.string(MAX_STRING_LEN).unwrap(),
-            "minecraft:textures/gui/advancements/backgrounds/stone.png"
+            "minecraft:gui/advancements/backgrounds/stone"
         );
         assert_eq!(r.varint().unwrap(), 1);
         assert_eq!(r.varint().unwrap(), 1);
@@ -1319,5 +1342,41 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 0);
         assert!(!r.bool().unwrap()); // show_advancements = !reset
         assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn translates_advancement_background_textures_and_falls_back_modded_namespaces() {
+        for bg in ["stone", "adventure", "end", "husbandry", "nether"] {
+            assert_eq!(
+                translate_advancement_background_767_to_777(&format!(
+                    "minecraft:textures/gui/advancements/backgrounds/{bg}.png"
+                )),
+                format!("minecraft:gui/advancements/backgrounds/{bg}")
+            );
+        }
+        assert_eq!(
+            translate_advancement_background_767_to_777(
+                "textures/gui/advancements/backgrounds/stone.png"
+            ),
+            "minecraft:gui/advancements/backgrounds/stone"
+        );
+        assert_eq!(
+            translate_advancement_background_767_to_777(
+                "minecraft:gui/advancements/backgrounds/stone"
+            ),
+            "minecraft:gui/advancements/backgrounds/stone"
+        );
+        assert_eq!(
+            translate_advancement_background_767_to_777("aeronautics:textures/gui/advancement.png"),
+            DEFAULT_ADVANCEMENT_BACKGROUND_777
+        );
+        assert_eq!(
+            translate_advancement_background_767_to_777("create:textures/gui/advancements.png"),
+            DEFAULT_ADVANCEMENT_BACKGROUND_777
+        );
+        assert_eq!(
+            translate_advancement_background_767_to_777("minecraft:textures/block/stone.png"),
+            DEFAULT_ADVANCEMENT_BACKGROUND_777
+        );
     }
 }

@@ -330,6 +330,44 @@ pub fn translate_s2c(
     )
 }
 
+fn format_setup_failed_display(reason: &str, probed_count: usize) -> String {
+    if probed_count > 0 {
+        return format!(
+            "NeoForge channel negotiation updated ({probed_count} channels learned).\nReconnect to this server to continue joining."
+        );
+    }
+
+    let items: Vec<&str> = reason
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.len() <= 4 && reason.len() <= 400 {
+        return reason.to_owned();
+    }
+
+    let shown = items.len().min(4);
+    let mut lines: Vec<String> = items
+        .iter()
+        .take(shown)
+        .map(|item| truncate_chars(item, 100))
+        .collect();
+    if items.len() > shown {
+        lines.push(format!("... (+{} more)", items.len() - shown));
+    }
+    lines.join("\n")
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
 /// Translate S->C Configuration packets (`767` -> `777`/`779`), driving NeoForge 21.1.248
 /// negotiation and dispatching custom payloads through [`BridgeRegistry`].
 #[allow(clippy::too_many_arguments)]
@@ -382,8 +420,9 @@ pub fn translate_s2c_for_target(
                     reason,
                     probed_channels,
                 } => {
+                    let display = format_setup_failed_display(&reason, probed_channels.len());
                     let mut w = Writer::new();
-                    write_nbt_text(&mut w, &reason);
+                    write_nbt_text(&mut w, &display);
                     Ok(TranslationActions {
                         forward: vec![(s2c_777::DISCONNECT, w.data)],
                         disconnect_reason: Some(reason),
@@ -410,8 +449,15 @@ pub fn translate_s2c_for_target(
             } else {
                 Vec::new()
             };
-            let translated = crate::translate::text::translate_text_component_bytes(payload)
-                .unwrap_or_else(|_| payload.to_vec());
+            let translated = if !probed_channels.is_empty() {
+                let display = format_setup_failed_display(&reason, probed_channels.len());
+                let mut w = Writer::new();
+                write_nbt_text(&mut w, &display);
+                w.data
+            } else {
+                crate::translate::text::translate_text_component_bytes(payload)
+                    .unwrap_or_else(|_| payload.to_vec())
+            };
             Ok(TranslationActions {
                 forward: vec![(s2c_777::DISCONNECT, translated)],
                 disconnect_reason: Some(reason),
@@ -1314,5 +1360,33 @@ mod tests {
         let mut expected = transfer.data.clone();
         expected.push(0x00);
         assert_eq!(t_act.forward[0].1, expected);
+    }
+
+    #[test]
+    fn formats_setup_failed_display_concisely() {
+        let probed_msg = format_setup_failed_display("create:a: missing; create:b: missing", 227);
+        assert!(probed_msg.contains("227 channels learned"));
+        assert!(probed_msg.contains("Reconnect"));
+
+        let short_msg = "mod:a: version mismatch; mod:b: missing";
+        assert_eq!(format_setup_failed_display(short_msg, 0), short_msg);
+
+        let long_item = format!("create:very_long_channel: {}", "x".repeat(140));
+        let many = (0..10)
+            .map(|i| {
+                if i == 0 {
+                    long_item.clone()
+                } else {
+                    format!("mod:ch_{i}: missing")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let truncated = format_setup_failed_display(&many, 0);
+        let lines: Vec<&str> = truncated.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].ends_with("..."));
+        assert!(lines[0].chars().count() <= 103);
+        assert_eq!(lines[4], "... (+6 more)");
     }
 }
