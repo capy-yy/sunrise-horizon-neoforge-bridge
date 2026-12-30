@@ -101,19 +101,24 @@ def ensure_mojang_reports(version: str, cache_dir: Path, java_bin: str) -> Path:
         return reports_dir
 
     ver_dir.mkdir(parents=True, exist_ok=True)
+    def _find_version_url(manifest_data: dict[str, Any]) -> str | None:
+        for entry in manifest_data.get("versions", []):
+            if entry.get("id") == version:
+                return entry.get("url")
+        return None
+
     manifest_cache = cache_dir / "mojang" / "version_manifest_v2.json"
+    ver_url = None
     if manifest_cache.is_file():
         manifest = json.loads(manifest_cache.read_text(encoding="utf-8"))
-    else:
+        ver_url = _find_version_url(manifest)
+
+    if not ver_url:
         manifest = json.loads(download_bytes(MOJANG_MANIFEST_URL).decode("utf-8"))
         manifest_cache.parent.mkdir(parents=True, exist_ok=True)
         manifest_cache.write_text(json.dumps(manifest), encoding="utf-8")
+        ver_url = _find_version_url(manifest)
 
-    ver_url = None
-    for entry in manifest.get("versions", []):
-        if entry.get("id") == version:
-            ver_url = entry.get("url")
-            break
     if not ver_url:
         raise RuntimeError(f"Minecraft version {version!r} not found in Mojang manifest")
 
@@ -565,11 +570,64 @@ def generate_vanilla_registries(
     return "\n".join(parts)
 
 
+def strip_rust_comments(text: str) -> str:
+    """Remove Rust line (//) and nested block (/* ... */) comments while preserving strings."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    block_depth = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
+                if block_depth == 0:
+                    out.append(" ")
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+        elif in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+            elif ch == '"':
+                in_string = False
+                i += 1
+            else:
+                i += 1
+        else:
+            if ch == '"':
+                in_string = True
+                out.append(ch)
+                i += 1
+            elif ch == "/" and nxt == "/":
+                i += 2
+                while i < n and text[i] != "\n":
+                    i += 1
+            elif ch == "/" and nxt == "*":
+                block_depth = 1
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
 def parse_sunrise_entity_serializers(src: str, entity_names_777: list[str]) -> list[list[int]]:
+    clean_src = strip_rust_comments(src)
+
     const_slices: dict[str, list[int]] = {}
     for m in re.finditer(
         r"(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Z0-9_]+)\s*:\s*&\[(?:i32|u8|u32|usize)\]\s*=\s*&\[([^\]]*)\];",
-        src,
+        clean_src,
         flags=re.DOTALL,
     ):
         name = m.group(1)
@@ -578,12 +636,12 @@ def parse_sunrise_entity_serializers(src: str, entity_names_777: list[str]) -> l
 
     m = re.search(
         r"(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+ENTITY_SERIALIZERS\s*:\s*[^=]+=\s*&?\[(.*?)\];",
-        src,
+        clean_src,
         flags=re.DOTALL,
     )
     if not m:
         raise RuntimeError("Could not find `ENTITY_SERIALIZERS` in Sunrise entity_data_schema.rs")
-    body = re.sub(r"//[^\n]*", "", m.group(1))
+    body = m.group(1)
 
     by_name: dict[str, list[int]] = {}
     for em in re.finditer(
@@ -609,9 +667,34 @@ def parse_sunrise_entity_serializers(src: str, entity_names_777: list[str]) -> l
 
 
 def verify_horizon_zombie_779_override(translate_v26_3_src: str) -> None:
-    if "DATA_FROSTBITE_CONVERSION_ID" not in translate_v26_3_src and "19" not in translate_v26_3_src:
+    if not re.search(r"DATA_FROSTBITE_CONVERSION_ID\b[^\n]*\bat\s+(?:index\s+)?19\b", translate_v26_3_src):
         raise RuntimeError(
-            "Expected Horizon translate/v26_3.rs to document Zombie index 19 shift for 26.4.1"
+            "Expected Horizon translate/v26_3.rs to document Zombie.DATA_FROSTBITE_CONVERSION_ID at index 19"
+        )
+
+    non_test_src = translate_v26_3_src.split("#[cfg(test)]", 1)[0]
+    code = strip_rust_comments(non_test_src)
+    fn_match = re.search(
+        r"pub\s+fn\s+entity_data\s*\([^)]*\)\s*\{(.*)\}",
+        code,
+        flags=re.DOTALL,
+    )
+    if not fn_match:
+        raise RuntimeError("Could not find `pub fn entity_data` in Horizon translate/v26_3.rs")
+    fn_body = fn_match.group(1)
+
+    has_zv_guard = bool(re.search(r"kind\s*!=\s*et::ZOMBIE_VILLAGER", fn_body))
+    has_range_shift = bool(
+        re.search(
+            r"matches!\s*\(\s*\*index\s*,\s*19\.\.=21\s*\)\s*\{\s*\*index\s*\+=\s*1\s*;\s*\}",
+            fn_body,
+            flags=re.DOTALL,
+        )
+    )
+    if not (has_zv_guard and has_range_shift):
+        raise RuntimeError(
+            "Unsupported Horizon translate/v26_3.rs entity_data shift layout: "
+            "expected ZOMBIE_VILLAGER indices 19..=21 shifted by +1"
         )
 
 
