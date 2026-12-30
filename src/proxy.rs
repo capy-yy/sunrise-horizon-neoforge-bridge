@@ -4,6 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -309,6 +310,15 @@ fn handle_connection(client_stream: TcpStream, upstream: UpstreamTarget) -> io::
     handle_connection_for_target(client_stream, upstream, crate::target::TARGET)
 }
 
+fn is_server_disconnect_767(state: ProtocolState, packet_id: i32) -> bool {
+    match state {
+        ProtocolState::Login => packet_id == 0x00,
+        ProtocolState::Configuration => packet_id == 0x02,
+        ProtocolState::Play => packet_id == crate::translate::play::s2c_767::DISCONNECT,
+        ProtocolState::Handshake | ProtocolState::Status => false,
+    }
+}
+
 fn handle_connection_for_target(
     client_stream: TcpStream,
     upstream: UpstreamTarget,
@@ -328,6 +338,7 @@ fn handle_connection_for_target(
     let compression: Arc<Mutex<CompressionState>> =
         Arc::new(Mutex::new(CompressionState::default()));
     let connected_session: Arc<Mutex<Option<SessionInfo>>> = Arc::new(Mutex::new(None));
+    let clean_disconnect = Arc::new(AtomicBool::new(false));
     let _disconnect_guard = DisconnectGuard {
         session: Arc::clone(&connected_session),
     };
@@ -341,6 +352,7 @@ fn handle_connection_for_target(
     let c2s_server_writer = Arc::clone(&server_writer);
     let c2s_client_writer = Arc::clone(&client_writer);
     let c2s_connected = Arc::clone(&connected_session);
+    let c2s_clean_disconnect = Arc::clone(&clean_disconnect);
     let mut client_reader = client_stream;
 
     let c2s_handle = thread::spawn(move || {
@@ -352,8 +364,16 @@ fn handle_connection_for_target(
                 Ok(raw) => raw,
                 Err(e) => {
                     let state = lock_or_recover(&c2s_translator).c2s_state;
-                    if e.kind() != io::ErrorKind::UnexpectedEof
-                        || matches!(state, ProtocolState::Configuration | ProtocolState::Play)
+                    let expected_close = c2s_clean_disconnect.load(Ordering::Acquire)
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::UnexpectedEof
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::BrokenPipe
+                        );
+                    if !expected_close
+                        && (e.kind() != io::ErrorKind::UnexpectedEof
+                            || matches!(state, ProtocolState::Configuration | ProtocolState::Play))
                     {
                         eprintln!("[nf-bridge] c2s read_raw_frame failed (state={state:?}): {e}");
                     }
@@ -415,6 +435,7 @@ fn handle_connection_for_target(
                     if let Some((disc_id, disc_payload)) =
                         encode_error_disconnect(prev, &e.to_string())
                     {
+                        c2s_clean_disconnect.store(true, Ordering::Release);
                         let thr = lock_or_recover(&c2s_compression).client_out;
                         {
                             let mut w = lock_or_recover(&c2s_client_writer);
@@ -478,8 +499,16 @@ fn handle_connection_for_target(
             Ok(raw) => raw,
             Err(e) => {
                 let state = lock_or_recover(&translator).s2c_state;
-                if e.kind() != io::ErrorKind::UnexpectedEof
-                    || matches!(state, ProtocolState::Configuration | ProtocolState::Play)
+                let expected_close = clean_disconnect.load(Ordering::Acquire)
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                    );
+                if !expected_close
+                    && (e.kind() != io::ErrorKind::UnexpectedEof
+                        || matches!(state, ProtocolState::Configuration | ProtocolState::Play))
                 {
                     eprintln!("[nf-bridge] s2c read_raw_frame failed (state={state:?}): {e}");
                 }
@@ -513,12 +542,12 @@ fn handle_connection_for_target(
                     } else {
                         None
                     };
-                    Ok((a, tr.s2c_state, lifecycle_session))
+                    Ok((a, prev, tr.s2c_state, lifecycle_session))
                 }
                 Err(e) => Err((prev, e)),
             }
         };
-        let (actions, state_after, lifecycle_session) = match step {
+        let (actions, state_before, state_after, lifecycle_session) = match step {
             Ok(ok) => ok,
             Err((prev, e)) => {
                 eprintln!(
@@ -530,6 +559,7 @@ fn handle_connection_for_target(
                 }
                 if let Some((disc_id, disc_payload)) = encode_error_disconnect(prev, &e.to_string())
                 {
+                    clean_disconnect.store(true, Ordering::Release);
                     let thr = lock_or_recover(&compression).client_out;
                     {
                         let mut w = lock_or_recover(&client_writer);
@@ -569,6 +599,10 @@ fn handle_connection_for_target(
             }
         }
 
+        if actions.disconnect_reason.is_some() || is_server_disconnect_767(state_before, packet_id) {
+            clean_disconnect.store(true, Ordering::Release);
+        }
+
         // Hold `client_writer` across forwarding AND updating `compression` so the C2S thread
         // cannot overtake `LoginFinished` with an uncompressed `*:payloads` Query.
         if !actions.forward.is_empty() || actions.set_compression.is_some() {
@@ -605,6 +639,7 @@ fn handle_connection_for_target(
         }
 
         if actions.disconnect_reason.is_some() {
+            clean_disconnect.store(true, Ordering::Release);
             {
                 let mut w = lock_or_recover(&client_writer);
                 let _ = w.flush();
