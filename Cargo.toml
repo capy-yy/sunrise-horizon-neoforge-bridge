@@ -4,8 +4,11 @@ version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Shared NeoForge 1.21.1 (21.1.248, protocol 767) <-> Sunrise 26.3 (protocol 777) protocol bridge and extension API library mod."
-exclude = ["horizon/", "scripts/"]
+exclude = ["horizon/", "scripts/", "replay-tests/"]
 
 [dependencies]
 sunrise-mod-api = { path = ".sunrise/sdk/api/crates/sunrise-mod-api" }
 miniz_oxide = "0.8"
+
+[features]
+replay-harness = []

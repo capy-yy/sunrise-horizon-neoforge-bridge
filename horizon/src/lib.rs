@@ -10,6 +10,8 @@ pub(crate) mod diag;
 pub(crate) mod neoforge;
 pub(crate) mod proxy;
 pub(crate) mod remap;
+#[cfg(any(test, feature = "replay-harness"))]
+pub mod replay;
 pub(crate) mod target;
 pub(crate) mod translate;
 pub(crate) mod vanilla_map;

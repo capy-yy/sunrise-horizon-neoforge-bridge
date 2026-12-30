@@ -8,3 +8,6 @@ description = "Shared NeoForge 1.21.1 (21.1.248, protocol 767) <-> Horizon 26.4.
 [dependencies]
 horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
 miniz_oxide = "0.8"
+
+[features]
+replay-harness = []

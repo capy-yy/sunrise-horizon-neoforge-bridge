@@ -1,0 +1,12 @@
+[package]
+name = "horizon-protocol-replay-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mod-horizon_neoforge_bridge = { path = "../../target/horizon-stage", features = ["replay-harness"] }
+horizon-protocol = { git = "https://github.com/horizon-rust/horizon", rev = "050b30414bdb49c022cc73e0bcdee6af25f6ea6a" }
+
+[patch.crates-io]
+libmimalloc-sys = { git = "https://github.com/horizon-rust/horizon", rev = "050b30414bdb49c022cc73e0bcdee6af25f6ea6a" }
