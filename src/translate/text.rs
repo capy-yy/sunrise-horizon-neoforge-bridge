@@ -796,13 +796,23 @@ fn rewrite_hover_event(val: NbtValue, depth: usize) -> Option<NbtValue> {
                 Some(_) => return None,
                 None => (map.remove("id"), map.remove("uuid"), map.remove("name")),
             };
-            let entity_id = match entity_id_val {
+            let mut entity_id = match entity_id_val {
                 Some(NbtValue::String(s)) => {
                     let norm = normalize_codec_identifier(&s, false)?;
                     rename_entity_767_to_777(&norm).to_owned()
                 }
                 _ => return None,
             };
+            let mut name_val = name_val;
+            if crate::vanilla_registries::vanilla_entity_name_to_777(&entity_id).is_none() {
+                let orig_entity_id = entity_id;
+                entity_id = "minecraft:armor_stand".to_owned();
+                if matches!(name_val, None | Some(NbtValue::End)) {
+                    name_val = Some(NbtValue::String(
+                        crate::translate::item::humanize_resource_id(&orig_entity_id),
+                    ));
+                }
+            }
             let uuid = parse_uuid_nbt(&uuid_val?)?;
             out.insert("action".to_owned(), NbtValue::String(action));
             out.insert("id".to_owned(), NbtValue::String(entity_id));
@@ -825,10 +835,10 @@ fn sanitize_item_template(
     if depth > MAX_REWRITE_DEPTH {
         return None;
     }
-    match val {
+    let (id, count, components) = match val {
         NbtValue::String(raw_id) => {
             let id = normalize_item_id(&raw_id)?;
-            Some((id, None, None))
+            (id, None, None)
         }
         NbtValue::Compound(mut map) => {
             let raw_id = match map.remove("id") {
@@ -853,10 +863,38 @@ fn sanitize_item_template(
                 }
                 _ => None,
             };
-            Some((id, count, components))
+            (id, count, components)
         }
-        _ => None,
+        _ => return None,
+    };
+
+    if crate::vanilla_registries::vanilla_item_name_to_777(&id).is_some() {
+        return Some((id, count, components));
     }
+
+    let orig_id = id;
+    let placeholder_id = "minecraft:magenta_concrete".to_owned();
+    let mut cmap = components.unwrap_or_default();
+    if !cmap.contains_key("minecraft:custom_name") && !cmap.contains_key("minecraft:item_name") {
+        cmap.remove("!minecraft:item_name");
+        cmap.insert(
+            "minecraft:item_name".to_owned(),
+            NbtValue::String(crate::translate::item::humanize_resource_id(&orig_id)),
+        );
+    }
+    cmap.remove("!minecraft:lore");
+    let lore = match cmap.remove("minecraft:lore") {
+        Some(NbtValue::List(mut lines)) => {
+            if lines.len() >= 256 {
+                lines.truncate(255);
+            }
+            lines.push(NbtValue::String(orig_id));
+            NbtValue::List(normalize_text_list(lines, false))
+        }
+        _ => NbtValue::List(vec![NbtValue::String(orig_id)]),
+    };
+    cmap.insert("minecraft:lore".to_owned(), lore);
+    Some((placeholder_id, count, Some(cmap)))
 }
 
 fn normalize_item_id(raw: &str) -> Option<String> {
@@ -2511,6 +2549,209 @@ mod tests {
                 ),
             ])),
             compound([("text", s("bad_e"))])
+        );
+
+        // show_item: modded string id -> minecraft:magenta_concrete with item_name and lore
+        assert_eq!(
+            roundtrip(compound([
+                ("text", s("modded")),
+                (
+                    "hoverEvent",
+                    compound([("action", s("show_item")), ("contents", s("create:wrench"))]),
+                ),
+            ])),
+            compound([
+                ("text", s("modded")),
+                (
+                    "hover_event",
+                    compound([
+                        ("action", s("show_item")),
+                        ("id", s("minecraft:magenta_concrete")),
+                        (
+                            "components",
+                            compound([
+                                ("minecraft:item_name", s("Wrench")),
+                                ("minecraft:lore", NbtValue::List(vec![s("create:wrench")])),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])
+        );
+
+        // show_item: modded compound with existing custom_name and lore preserves name and appends id
+        assert_eq!(
+            roundtrip(compound([
+                ("text", s("modded_c")),
+                (
+                    "hoverEvent",
+                    compound([
+                        ("action", s("show_item")),
+                        (
+                            "contents",
+                            compound([
+                                ("id", s("create:copper_backtank")),
+                                ("count", NbtValue::Int(2)),
+                                (
+                                    "components",
+                                    compound([
+                                        ("custom_name", s("Tank")),
+                                        ("lore", NbtValue::List(vec![s("Existing")])),
+                                    ]),
+                                ),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])),
+            compound([
+                ("text", s("modded_c")),
+                (
+                    "hover_event",
+                    compound([
+                        ("action", s("show_item")),
+                        ("id", s("minecraft:magenta_concrete")),
+                        ("count", NbtValue::Int(2)),
+                        (
+                            "components",
+                            compound([
+                                ("minecraft:custom_name", s("Tank")),
+                                (
+                                    "minecraft:lore",
+                                    NbtValue::List(vec![
+                                        s("Existing"),
+                                        s("create:copper_backtank"),
+                                    ]),
+                                ),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])
+        );
+
+        // show_item: modded item with 256 lore lines stays capped at 256 and retains orig_id
+        let input_lore: Vec<NbtValue> = (0..256).map(|i| s(&format!("L{i}"))).collect();
+        let mut expected_lore: Vec<NbtValue> = (0..255).map(|i| s(&format!("L{i}"))).collect();
+        expected_lore.push(s("create:wrench"));
+        assert_eq!(
+            roundtrip(compound([
+                ("text", s("modded_256")),
+                (
+                    "hoverEvent",
+                    compound([
+                        ("action", s("show_item")),
+                        (
+                            "contents",
+                            compound([
+                                ("id", s("create:wrench")),
+                                (
+                                    "components",
+                                    compound([("minecraft:lore", NbtValue::List(input_lore))]),
+                                ),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])),
+            compound([
+                ("text", s("modded_256")),
+                (
+                    "hover_event",
+                    compound([
+                        ("action", s("show_item")),
+                        ("id", s("minecraft:magenta_concrete")),
+                        (
+                            "components",
+                            compound([
+                                ("minecraft:item_name", s("Wrench")),
+                                ("minecraft:lore", NbtValue::List(expected_lore)),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])
+        );
+
+        // show_item: modded item with !minecraft:item_name and !minecraft:lore drops conflicting removals
+        assert_eq!(
+            roundtrip(compound([
+                ("text", s("modded_rem")),
+                (
+                    "hoverEvent",
+                    compound([
+                        ("action", s("show_item")),
+                        (
+                            "contents",
+                            compound([
+                                ("id", s("create:wrench")),
+                                (
+                                    "components",
+                                    compound([
+                                        ("!minecraft:item_name", compound([])),
+                                        ("!minecraft:lore", compound([])),
+                                    ]),
+                                ),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])),
+            compound([
+                ("text", s("modded_rem")),
+                (
+                    "hover_event",
+                    compound([
+                        ("action", s("show_item")),
+                        ("id", s("minecraft:magenta_concrete")),
+                        (
+                            "components",
+                            compound([
+                                ("minecraft:item_name", s("Wrench")),
+                                ("minecraft:lore", NbtValue::List(vec![s("create:wrench")])),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])
+        );
+
+        // show_entity: modded entity -> minecraft:armor_stand with humanized name
+        let uuid_int = NbtValue::IntArray(vec![
+            0x0123_4567,
+            0x89ab_cdef_u32 as i32,
+            0xfedc_ba98_u32 as i32,
+            0x7654_3210,
+        ]);
+        assert_eq!(
+            roundtrip(compound([
+                ("text", s("modded_e")),
+                (
+                    "hoverEvent",
+                    compound([
+                        ("action", s("show_entity")),
+                        (
+                            "contents",
+                            compound([
+                                ("type", s("create:stationary_contraption")),
+                                ("id", s(uuid_str)),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])),
+            compound([
+                ("text", s("modded_e")),
+                (
+                    "hover_event",
+                    compound([
+                        ("action", s("show_entity")),
+                        ("id", s("minecraft:armor_stand")),
+                        ("name", s("Stationary Contraption")),
+                        ("uuid", uuid_int),
+                    ]),
+                ),
+            ])
         );
     }
 

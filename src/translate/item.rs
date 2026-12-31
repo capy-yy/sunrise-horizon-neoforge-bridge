@@ -29,7 +29,7 @@
 //!   already-decoded components, and report `synced = false` so callers never hit
 //!   fatal `UnexpectedEof`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::api::{BridgeRegistry, EquippableSlot};
 use crate::diag;
@@ -160,6 +160,8 @@ const HIDE_ADDITIONAL_TOOLTIP_777_IDS: &[i32] = &[
 pub struct TranslatedSlot {
     /// Exact bytes read from the 767 stream if `synced`, or `[0]` (empty slot) if unaligned.
     pub raw_767: Vec<u8>,
+    /// Exact bytes written to the 777/779 stream for defense-in-depth cache preservation.
+    pub raw_777: Vec<u8>,
     /// `(item_id_777, count)` for non-empty items, or `None` for empty/air slots.
     pub item_777: Option<(i32, i32)>,
     /// `true` if the reader remained aligned at the next slot boundary.
@@ -244,6 +246,53 @@ pub fn map_component_id_767_to_777(id_767: i32) -> Option<i32> {
     }
 }
 
+const BRIDGE_SIG_NBT_KEY: &str = "__nf_bridge_sig";
+
+/// Hash a `767` wire `ItemStack` without its leading `count` VarInt (FNV-1a 64-bit + SplitMix64)
+/// so identical stacks with different counts share a signature while differing stripped modded
+/// components produce distinct identities.
+fn hash_767_stack_identity(raw_767: &[u8]) -> Option<i64> {
+    let mut r = Reader::new(raw_767);
+    let _count = r.varint().ok()?;
+    let body = r.rest();
+    if body.is_empty() {
+        return None;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in body {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    Some(h as i64)
+}
+
+fn embed_bridge_signature_in_custom_data(
+    added: &mut Vec<(i32, Vec<u8>)>,
+    removed: &mut Vec<i32>,
+    sig: i64,
+) {
+    let mut map = if let Some((_, existing)) = added.iter().find(|(k, _)| *k == id_777::CUSTOM_DATA)
+    {
+        let mut r = Reader::new(existing);
+        match read_nbt_value(&mut r) {
+            Ok(NbtValue::Compound(m)) if r.remaining() == 0 => m,
+            _ => return,
+        }
+    } else {
+        BTreeMap::new()
+    };
+    removed.retain(|&id| id != id_777::CUSTOM_DATA);
+    map.insert(BRIDGE_SIG_NBT_KEY.to_owned(), NbtValue::Long(sig));
+    let mut w = Writer::new();
+    write_nbt_value(&mut w, &NbtValue::Compound(map));
+    upsert_component(added, id_777::CUSTOM_DATA, w.data);
+}
+
 /// Translate one `767` `ItemStack.OPTIONAL_STREAM_CODEC` slot into `777` format.
 ///
 /// Returns `Ok(true)` if the reader remains aligned at the next slot boundary, or `Ok(false)`
@@ -254,23 +303,39 @@ pub fn translate_slot_767_to_777(
     remap: &RemapTable,
     registry: &BridgeRegistry,
 ) -> WireResult<bool> {
-    Ok(translate_slot_767_to_777_with_meta(r, w, remap, registry)?.synced)
+    Ok(translate_slot_767_to_777_inner(r, w, remap, registry, false)?.synced)
 }
 
 /// Translate one `767` optional slot into `777` format and capture slot metadata for caching.
+///
+/// When modded components are stripped while staying aligned, embeds a count-independent
+/// `__nf_bridge_sig` tag inside `CUSTOM_DATA` so distinct stacks (e.g. backpacks with different
+/// `storage_uuid`s) remain distinguishable during Survival clicks and Creative moves.
 pub fn translate_slot_767_to_777_with_meta(
     r: &mut Reader<'_>,
     w: &mut Writer,
     remap: &RemapTable,
     registry: &BridgeRegistry,
 ) -> WireResult<TranslatedSlot> {
+    translate_slot_767_to_777_inner(r, w, remap, registry, true)
+}
+
+fn translate_slot_767_to_777_inner(
+    r: &mut Reader<'_>,
+    w: &mut Writer,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+    embed_stripped_identity: bool,
+) -> WireResult<TranslatedSlot> {
     let start_rest = r.rest();
+    let out_start = w.data.len();
     let count = r.varint()?;
     if count <= 0 {
         w.varint(0);
         let consumed = start_rest.len() - r.remaining();
         return Ok(TranslatedSlot {
             raw_767: start_rest[..consumed].to_vec(),
+            raw_777: w.data[out_start..].to_vec(),
             item_777: None,
             synced: true,
             fingerprint: item_hash::ComponentFingerprint::empty(),
@@ -278,9 +343,10 @@ pub fn translate_slot_767_to_777_with_meta(
     }
     let item_id = r.varint()?;
     let outcome = remap.remap_item_detailed(item_id, registry);
-    let (mut added, removed, synced) = translate_patch_767_to_777(r, remap, registry, 0)?;
+    let (mut added, mut removed, synced, stripped_modded) =
+        translate_patch_767_to_777(r, remap, registry, 0)?;
 
-    // Capture raw 767 bytes BEFORE synthesizing display/equippable metadata.
+    // Capture raw 767 bytes BEFORE synthesizing display/equippable metadata or bridge signature.
     let raw_767 = if synced {
         let consumed = start_rest.len() - r.remaining();
         start_rest[..consumed].to_vec()
@@ -289,7 +355,12 @@ pub fn translate_slot_767_to_777_with_meta(
     };
 
     apply_mapped_item_metadata(&outcome, &mut added, remap);
-    // Compute fingerprint AFTER synthesizing metadata so it matches what Sunrise/Horizon hashes back.
+    if embed_stripped_identity && synced && stripped_modded {
+        if let Some(sig) = hash_767_stack_identity(&raw_767) {
+            embed_bridge_signature_in_custom_data(&mut added, &mut removed, sig);
+        }
+    }
+    // Compute fingerprint AFTER synthesizing metadata/signature so it matches what Sunrise/Horizon hashes back.
     let fingerprint = item_hash::fingerprint_777_patch(&added, &removed, remap);
 
     w.varint(count);
@@ -298,6 +369,7 @@ pub fn translate_slot_767_to_777_with_meta(
 
     Ok(TranslatedSlot {
         raw_767,
+        raw_777: w.data[out_start..].to_vec(),
         item_777: Some((outcome.item_id_777, count)),
         synced,
         fingerprint,
@@ -313,7 +385,7 @@ pub fn translate_slot_to_template_767_to_777(
     remap: &RemapTable,
     registry: &BridgeRegistry,
 ) -> WireResult<bool> {
-    translate_slot_to_template_inner(r, w, remap, registry, 0)
+    Ok(translate_slot_to_template_inner(r, w, remap, registry, 0)?.0)
 }
 
 fn translate_slot_to_template_inner(
@@ -322,7 +394,7 @@ fn translate_slot_to_template_inner(
     remap: &RemapTable,
     registry: &BridgeRegistry,
     depth: usize,
-) -> WireResult<bool> {
+) -> WireResult<(bool, bool)> {
     if depth >= MAX_SLOT_DEPTH {
         diag::warn_once(
             "slot_depth_exceeded",
@@ -332,7 +404,7 @@ fn translate_slot_to_template_inner(
             ),
         );
         let _ = r.take_rest();
-        return Ok(false);
+        return Ok((false, false));
     }
     let count = r.varint()?;
     if count <= 0 {
@@ -342,13 +414,14 @@ fn translate_slot_to_template_inner(
     }
     let item_id = r.varint()?;
     let outcome = remap.remap_item_detailed(item_id, registry);
-    let (mut added, removed, synced) = translate_patch_767_to_777(r, remap, registry, depth)?;
+    let (mut added, removed, synced, inner_stripped) =
+        translate_patch_767_to_777(r, remap, registry, depth)?;
     apply_mapped_item_metadata(&outcome, &mut added, remap);
 
     w.varint(outcome.item_id_777);
     w.varint(count);
     write_patch_for_target(w, &added, &removed, remap.target);
-    Ok(synced)
+    Ok((synced, inner_stripped || outcome.mapped_item.is_some()))
 }
 
 /// Decode a `777`/`779` `HashedStack` (`Option<HashedSlot>`), deduplicating keys per `HashedPatchMap`.
@@ -386,27 +459,38 @@ pub fn read_hashed_slot_777(r: &mut Reader<'_>) -> WireResult<Option<HashedSlot7
     }))
 }
 
-/// Translate a Sunrise `777` or Horizon `779` `DelimitedSlot` (`ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC`,
-/// used by `SET_CREATIVE_MODE_SLOT`) back to a MC `1.21.1` (`767`) optional slot.
+/// Parsed Sunrise `777` / Horizon `779` `DelimitedSlot` used by `SET_CREATIVE_MODE_SLOT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDelimitedSlot777 {
+    pub count: i32,
+    pub item_id_777: i32,
+    pub fingerprint: item_hash::ComponentFingerprint,
+    /// Fallback `767` wire slot bytes produced by direct `777 -> 767` translation.
+    pub fallback_767: Vec<u8>,
+    /// Exact `777` non-delimited `Slot` wire bytes for caching if this is a freshly spawned item.
+    pub raw_777: Vec<u8>,
+}
+
+/// Parse a Sunrise `777` or Horizon `779` `DelimitedSlot` (`ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC`)
+/// into its identity, persistent component fingerprint, non-delimited `777` bytes, and direct `767` fallback.
 ///
-/// Unknown components are safely skipped via their length prefix; unmappable items emit an empty slot (`0`).
-#[allow(dead_code)]
-pub fn translate_delimited_slot_777_to_767(
+/// Returns `Ok(None)` for empty slots (`count <= 0`).
+pub fn parse_delimited_slot_777_to_767(
     r: &mut Reader<'_>,
-    w: &mut Writer,
     remap: &RemapTable,
     _registry: &BridgeRegistry,
-) -> WireResult<()> {
+) -> WireResult<Option<ParsedDelimitedSlot777>> {
     let count = r.varint()?;
     if count <= 0 {
-        w.varint(0);
-        return Ok(());
+        return Ok(None);
     }
     let item_id_777 = r.varint()?;
     let positive = r.count(65536)?;
     let negative = r.count(65536)?;
 
+    let mut all_added_777: Vec<(i32, Vec<u8>)> = Vec::with_capacity(positive.min(64));
     let mut raw_added: Vec<(i32, &[u8])> = Vec::with_capacity(positive.min(64));
+    let mut removed_777: Vec<i32> = Vec::with_capacity(negative.min(64));
     let mut hidden_777: HashSet<i32> = HashSet::new();
     let mut hide_tooltip = false;
 
@@ -417,6 +501,7 @@ pub fn translate_delimited_slot_777_to_767(
         let Some(kind_777) = wire_component_id_down(kind_wire, remap.target) else {
             continue;
         };
+        upsert_component(&mut all_added_777, kind_777, data.to_vec());
         if kind_777 == id_777::TOOLTIP_DISPLAY {
             if let Ok((hide, hidden)) = parse_tooltip_display_777(data, remap.target) {
                 hide_tooltip = hide;
@@ -427,32 +512,66 @@ pub fn translate_delimited_slot_777_to_767(
         }
     }
     for _ in 0..negative {
-        let _ = r.varint()?;
-    }
-
-    let Some(item_767) = remap.remap_item_777_to_767(item_id_777) else {
-        w.varint(0);
-        return Ok(());
-    };
-    if item_767 <= 0 {
-        w.varint(0);
-        return Ok(());
-    }
-
-    let mut out_added: Vec<(i32, Vec<u8>)> = Vec::new();
-    for (kind_777, data) in raw_added {
-        let show = !hidden_777.contains(&kind_777);
-        if let Some((id_767, bytes)) = translate_component_777_to_767(kind_777, data, show) {
-            upsert_component(&mut out_added, id_767, bytes);
+        let kind_wire = r.varint()?;
+        if let Some(kind_777) = wire_component_id_down(kind_wire, remap.target) {
+            if !removed_777.contains(&kind_777) {
+                removed_777.push(kind_777);
+            }
         }
     }
-    if hide_tooltip {
-        upsert_component(&mut out_added, 15, Vec::new());
-    }
 
-    w.varint(count);
-    w.varint(item_767);
-    write_patch_raw(w, &out_added, &[]);
+    let fingerprint = item_hash::fingerprint_777_patch(&all_added_777, &removed_777, remap);
+    let mut w777 = Writer::with_capacity(16 + all_added_777.len() * 8);
+    w777.varint(count);
+    w777.varint(item_id_777);
+    write_patch_for_target(&mut w777, &all_added_777, &removed_777, remap.target);
+
+    let fallback_767 = match remap.remap_item_777_to_767(item_id_777) {
+        Some(item_767) if item_767 > 0 => {
+            let mut out_added: Vec<(i32, Vec<u8>)> = Vec::new();
+            for (kind_777, data) in raw_added {
+                let show = !hidden_777.contains(&kind_777);
+                if let Some((id_767, bytes)) = translate_component_777_to_767(kind_777, data, show)
+                {
+                    upsert_component(&mut out_added, id_767, bytes);
+                }
+            }
+            if hide_tooltip {
+                upsert_component(&mut out_added, 15, Vec::new());
+            }
+            let mut w767 = Writer::with_capacity(16 + out_added.len() * 8);
+            w767.varint(count);
+            w767.varint(item_767);
+            write_patch_raw(&mut w767, &out_added, &[]);
+            w767.data
+        }
+        _ => vec![0],
+    };
+
+    Ok(Some(ParsedDelimitedSlot777 {
+        count,
+        item_id_777,
+        fingerprint,
+        fallback_767,
+        raw_777: w777.data,
+    }))
+}
+
+/// Translate a Sunrise `777` or Horizon `779` `DelimitedSlot` (`ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC`,
+/// used by `SET_CREATIVE_MODE_SLOT`) back to a MC `1.21.1` (`767`) optional slot.
+///
+/// Unknown components are safely skipped via their length prefix; unmappable items emit an empty slot (`0`).
+#[allow(dead_code)]
+pub fn translate_delimited_slot_777_to_767(
+    r: &mut Reader<'_>,
+    w: &mut Writer,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<()> {
+    match parse_delimited_slot_777_to_767(r, remap, registry)? {
+        Some(parsed) => w.bytes(&parsed.fallback_767),
+        None => w.varint(0),
+    }
     Ok(())
 }
 
@@ -478,7 +597,20 @@ fn translate_component_777_to_767(
     show_in_tooltip: bool,
 ) -> Option<(i32, Vec<u8>)> {
     match kind_777 {
-        id_777::CUSTOM_DATA => Some((0, data.to_vec())),
+        id_777::CUSTOM_DATA => {
+            let mut r = Reader::new(data);
+            if let Ok(NbtValue::Compound(mut map)) = read_nbt_value(&mut r) {
+                if r.remaining() == 0 && map.remove(BRIDGE_SIG_NBT_KEY).is_some() {
+                    if map.is_empty() {
+                        return None;
+                    }
+                    let mut w = Writer::new();
+                    write_nbt_value(&mut w, &NbtValue::Compound(map));
+                    return Some((0, w.data));
+                }
+            }
+            Some((0, data.to_vec()))
+        }
         id_777::MAX_STACK_SIZE => Some((1, data.to_vec())),
         id_777::MAX_DAMAGE => Some((2, data.to_vec())),
         id_777::DAMAGE => Some((3, data.to_vec())),
@@ -605,7 +737,7 @@ fn equippable_slot_wire_id(slot: EquippableSlot) -> i32 {
     }
 }
 
-fn humanize_resource_id(res_id: &str) -> String {
+pub(crate) fn humanize_resource_id(res_id: &str) -> String {
     let path = res_id.split_once(':').map_or(res_id, |(_, p)| p);
     let path = path.rsplit_once('/').map_or(path, |(_, leaf)| leaf);
     path.split('_')
@@ -730,6 +862,7 @@ pub fn translate_exact_components_767_to_777(
     let mut hide_tooltip = false;
     let mut hidden_components: Vec<i32> = Vec::new();
     let mut synced = true;
+    let mut stripped_modded = false;
     for _ in 0..count {
         let wire_comp_id = r.varint()?;
         if !translate_added_component_767_to_777(
@@ -741,6 +874,7 @@ pub fn translate_exact_components_767_to_777(
             &mut added_out,
             &mut hide_tooltip,
             &mut hidden_components,
+            &mut stripped_modded,
         )? {
             synced = false;
             break;
@@ -772,13 +906,13 @@ fn finalize_tooltip_display(
     }
 }
 
-/// Read a `767` `DataComponentPatch` and return `(added_777, removed_777, synced)`.
+/// Read a `767` `DataComponentPatch` and return `(added_777, removed_777, synced, stripped_modded)`.
 fn translate_patch_767_to_777(
     r: &mut Reader<'_>,
     remap: &RemapTable,
     registry: &BridgeRegistry,
     depth: usize,
-) -> WireResult<(Vec<(i32, Vec<u8>)>, Vec<i32>, bool)> {
+) -> WireResult<(Vec<(i32, Vec<u8>)>, Vec<i32>, bool, bool)> {
     let added_count = r.count(256)?;
     let removed_count = r.count(256)?;
 
@@ -786,6 +920,7 @@ fn translate_patch_767_to_777(
     let mut hide_tooltip = false;
     let mut hidden_components: Vec<i32> = Vec::new();
     let mut synced = true;
+    let mut stripped_modded = false;
 
     for _ in 0..added_count {
         let wire_comp_id = r.varint()?;
@@ -798,6 +933,7 @@ fn translate_patch_767_to_777(
             &mut added_out,
             &mut hide_tooltip,
             &mut hidden_components,
+            &mut stripped_modded,
         )? {
             synced = false;
             break;
@@ -815,86 +951,175 @@ fn translate_patch_767_to_777(
     if synced {
         for _ in 0..removed_count {
             let rem_wire = r.varint()?;
-            if let Some(rem_777) = remap
-                .canonical_vanilla_data_component_767(rem_wire)
-                .and_then(map_component_id_767_to_777)
-            {
-                if !removed_out.contains(&rem_777) {
-                    removed_out.push(rem_777);
+            match remap.canonical_vanilla_data_component_767(rem_wire) {
+                Some(canonical) => {
+                    if let Some(rem_777) = map_component_id_767_to_777(canonical) {
+                        if !removed_out.contains(&rem_777) {
+                            removed_out.push(rem_777);
+                        }
+                    }
+                }
+                None => {
+                    stripped_modded = true;
                 }
             }
         }
     }
 
-    Ok((added_out, removed_out, synced))
+    Ok((added_out, removed_out, synced, stripped_modded))
+}
+
+fn skip_i32_len(r: &mut Reader<'_>, max: usize) -> Option<usize> {
+    let n = r.i32().ok()?;
+    if n < 0 {
+        return None;
+    }
+    let n = n as usize;
+    if n > max || n > r.remaining() {
+        return None;
+    }
+    Some(n)
+}
+
+fn skip_optional_item_stack_767(
+    r: &mut Reader<'_>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+    depth: usize,
+) -> Option<()> {
+    let count = r.varint().ok()?;
+    if count <= 0 {
+        return Some(());
+    }
+    if depth + 1 >= MAX_SLOT_DEPTH {
+        return None;
+    }
+    let _item_id = r.varint().ok()?;
+    let (_, _, synced, _) = translate_patch_767_to_777(r, remap, registry, depth + 1).ok()?;
+    synced.then_some(())
+}
+
+fn skip_item_container_contents_767(
+    r: &mut Reader<'_>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+    depth: usize,
+) -> Option<()> {
+    let n = r.count(256).ok()?;
+    for _ in 0..n {
+        skip_optional_item_stack_767(r, remap, registry, depth)?;
+    }
+    Some(())
+}
+
+fn skip_optional_fluid_stack_767(
+    r: &mut Reader<'_>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+    depth: usize,
+) -> Option<()> {
+    let amount = r.varint().ok()?;
+    if amount <= 0 {
+        return Some(());
+    }
+    if depth + 1 >= MAX_SLOT_DEPTH {
+        return None;
+    }
+    let _fluid_id = r.varint().ok()?;
+    let (_, _, synced, _) = translate_patch_767_to_777(r, remap, registry, depth + 1).ok()?;
+    synced.then_some(())
+}
+
+fn skip_clipboard_pages_767(
+    r: &mut Reader<'_>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+    depth: usize,
+) -> Option<()> {
+    let pages = r.count(4096).ok()?;
+    for _ in 0..pages {
+        let entries = r.count(4096).ok()?;
+        for _ in 0..entries {
+            let _checked = r.bool().ok()?;
+            let _text = read_nbt_raw(r).ok()?;
+            skip_optional_item_stack_767(r, remap, registry, depth)?;
+            let _item_amount = r.i32().ok()?;
+        }
+    }
+    Some(())
+}
+
+fn skip_package_order_767(
+    r: &mut Reader<'_>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+    depth: usize,
+) -> Option<()> {
+    let n = r.count(4096).ok()?;
+    for _ in 0..n {
+        skip_optional_item_stack_767(r, remap, registry, depth)?;
+        let _big_count = r.varint().ok()?;
+    }
+    Some(())
+}
+
+fn skip_package_order_with_crafts_767(
+    r: &mut Reader<'_>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+    depth: usize,
+) -> Option<()> {
+    skip_package_order_767(r, remap, registry, depth)?;
+    let crafts = r.count(4096).ok()?;
+    for _ in 0..crafts {
+        skip_package_order_767(r, remap, registry, depth)?;
+        let _craft_count = r.varint().ok()?;
+    }
+    Some(())
 }
 
 /// Built-in wire skippers for common modded `1.21.1` data components with standard vanilla
-/// `StreamCodec` payloads, so they are cleanly stripped without truncating subsequent item slots.
+/// `StreamCodec` or `javap`-verified mod codec payloads, so they are cleanly stripped without
+/// truncating subsequent item slots.
 ///
 /// Addon decoders registered via [`BridgeRegistry::decode_data_component`] always take precedence.
-fn skip_builtin_modded_data_component(name: &str, rest: &[u8]) -> Option<usize> {
+fn skip_builtin_modded_data_component(
+    name: &str,
+    rest: &[u8],
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+    depth: usize,
+) -> Option<usize> {
     let mut sub = Reader::new(rest);
     match name {
-        // Create 6.0.x (`AllDataComponents`): `ByteBufCodecs.VAR_INT` / `idMapper(BLOCK_STATE_REGISTRY)`
-        "create:banktank_air" | "create:shaper_block_used" => {
+        // VarInt / idMapper / Catnip `ofEnum` / NeoForge `enumCodec`
+        "create:banktank_air"
+        | "create:shaper_block_used"
+        | "create:placement_pattern"
+        | "create:shaper_brush"
+        | "create:shaper_placement_options"
+        | "create:shaper_tool"
+        | "create:attribute_filter_whitelist_mode"
+        | "create:schematic_rotation"
+        | "create:schematic_mirror"
+        | "create:potion_fluid_bottle_type"
+        | "create:clipboard_type"
+        | "sophisticatedcore:sort_by"
+        | "sophisticatedcore:feed_at_hunger_level"
+        | "sophisticatedcore:direction"
+        | "sophisticatedcore:void_type"
+        | "sophisticatedcore:automation_direction"
+        | "sophisticatedcore:repeat_mode"
+        | "sophisticatedcore:entity_match"
+        | "sophisticatedbackpacks:inventory_order"
+        | "sophisticatedbackpacks:tool_swap_mode" => {
             let _ = sub.varint().ok()?;
         }
-        // Create 6.0.x: `ByteBufCodecs.INT` (4-byte big-endian i32)
+        // `ByteBufCodecs.INT` (4-byte big-endian i32)
         "create:schematic_hash"
         | "create:chromatic_compound_collecting_light"
-        | "create:clipboard_previously_opened_page" => {
-            let _ = sub.i32().ok()?;
-        }
-        // Create 6.0.x: `ByteBufCodecs.BOOL` (1-byte bool)
-        "create:inferred_from_recipe"
-        | "create:shaper_swap"
-        | "create:filter_items_respect_nbt"
-        | "create:filter_items_blacklist"
-        | "create:track_extend_curve"
-        | "create:track_targeting_item_selected_direction"
-        | "create:schematic_deployed"
-        | "create:symmetry_wand_enable"
-        | "create:symmetry_wand_simulate" => {
-            let _ = sub.bool().ok()?;
-        }
-        // Create 6.0.x: `ByteBufCodecs.STRING_UTF8`
-        "create:schematic_owner"
-        | "create:schematic_file"
-        | "create:shopping_list_address"
-        | "create:package_address" => {
-            let _ = sub.string(32767).ok()?;
-        }
-        // Create 6.0.x: `BlockPos.STREAM_CODEC` (8-byte packed i64)
-        "create:belt_first_shaft"
-        | "create:shaper_brush_params"
-        | "create:track_targeting_item_selected_pos"
-        | "create:schematic_anchor" => {
-            let _ = sub.i64().ok()?;
-        }
-        // Create 6.0.x: `UUIDUtil.STREAM_CODEC` (16-byte UUID)
-        "create:toolbox_uuid" => {
-            let _ = sub.uuid().ok()?;
-        }
-        // Create 6.0.x: `ByteBufCodecs.COMPOUND_TAG` (network NBT compound)
-        "create:shaper_block_data"
-        | "create:minecart_contraption_data"
-        | "create:train_schedule"
-        | "create:clipboard_copied_values" => {
-            let _ = read_nbt_raw(&mut sub).ok()?;
-        }
-        // Create 6.0.x: `StreamCodec.unit(Unit.INSTANCE)` (0 bytes)
-        "create:sand_paper_jei" | "create:clipboard_read_only" => {}
-        // Sophisticated Core 1.21.1 (`ModCoreDataComponents`): `CustomData.STREAM_CODEC` (network NBT compound)
-        "sophisticatedcore:render_info_tag" => {
-            let _ = read_nbt_raw(&mut sub).ok()?;
-        }
-        // Sophisticated Core 1.21.1: `UUIDUtil.STREAM_CODEC` (16-byte UUID)
-        "sophisticatedcore:storage_uuid" => {
-            let _ = sub.uuid().ok()?;
-        }
-        // Sophisticated Core 1.21.1: `ByteBufCodecs.INT` (4-byte big-endian i32)
-        "sophisticatedcore:number_of_inventory_slots"
+        | "create:clipboard_previously_opened_page"
+        | "sophisticatedcore:number_of_inventory_slots"
         | "sophisticatedcore:number_of_upgrade_slots"
         | "sophisticatedcore:main_color"
         | "sophisticatedcore:accent_color"
@@ -905,26 +1130,38 @@ fn skip_builtin_modded_data_component(name: &str, rest: &[u8]) -> Option<usize> 
         | "sophisticatedcore:level"
         | "sophisticatedcore:levels_to_store"
         | "sophisticatedcore:levels_to_take"
-        | "sophisticatedcore:disc_slot_active" => {
+        | "sophisticatedcore:disc_slot_active"
+        | "sophisticatedbackpacks:sleeping_bag_color"
+        | "sophisticatedbackpacks:columns_taken"
+        | "sophisticatedbackpacks:tier_upgrade_source_columns"
+        | "sophisticatedbackpacks:tier_upgrade_source_inventory_slots"
+        | "sophisticatedbackpacks:tier_upgrade_source_upgrade_slots" => {
             let _ = sub.i32().ok()?;
         }
-        // Sophisticated Core 1.21.1: `ByteBufCodecs.VAR_LONG`
+        // `ByteBufCodecs.VAR_LONG`
         "sophisticatedcore:linked_storage_render_revision"
         | "sophisticatedcore:burn_time_finish"
         | "sophisticatedcore:cook_time_finish"
         | "sophisticatedcore:disc_finish_time" => {
             let _ = sub.varlong().ok()?;
         }
-        // Sophisticated Core 1.21.1: `ByteBufCodecs.FLOAT` (4-byte big-endian f32)
-        "sophisticatedcore:stored_xp" => {
+        // `ByteBufCodecs.FLOAT` (4-byte big-endian f32)
+        "sophisticatedcore:stored_xp"
+        | "sophisticatedbackpacks:loot_factor"
+        | "simulated:bounciness" => {
             let _ = sub.f32().ok()?;
         }
-        // Sophisticated Core 1.21.1: `ResourceLocation.STREAM_CODEC` (UTF-8 string)
-        "sophisticatedcore:recipe_id" => {
-            let _ = sub.string(32767).ok()?;
-        }
-        // Sophisticated Core 1.21.1: `ByteBufCodecs.BOOL` (1-byte bool)
-        "sophisticatedcore:linked_storage_primary_endpoint"
+        // `ByteBufCodecs.BOOL` (1-byte bool)
+        "create:inferred_from_recipe"
+        | "create:shaper_swap"
+        | "create:filter_items_respect_nbt"
+        | "create:filter_items_blacklist"
+        | "create:track_extend_curve"
+        | "create:track_targeting_item_selected_direction"
+        | "create:schematic_deployed"
+        | "create:symmetry_wand_enable"
+        | "create:symmetry_wand_simulate"
+        | "sophisticatedcore:linked_storage_primary_endpoint"
         | "sophisticatedcore:shift_click_into_storage"
         | "sophisticatedcore:refill_crafting_grid"
         | "sophisticatedcore:refill_input"
@@ -945,8 +1182,231 @@ fn skip_builtin_modded_data_component(name: &str, rest: &[u8]) -> Option<usize> 
         | "sophisticatedcore:shuffle"
         | "sophisticatedcore:match_all_effects"
         | "sophisticatedcore:match_effect_duration"
-        | "sophisticatedcore:match_effect_amplifier" => {
+        | "sophisticatedcore:match_effect_amplifier"
+        | "sophisticatedbackpacks:sleeping_key_interaction"
+        | "sophisticatedbackpacks:linked_mob_catcher"
+        | "sophisticatedbackpacks:filter_by_inventory"
+        | "sophisticatedbackpacks:should_swap_weapon" => {
             let _ = sub.bool().ok()?;
+        }
+        // `ByteBufCodecs.STRING_UTF8` / `ResourceLocation.STREAM_CODEC`
+        "create:schematic_owner"
+        | "create:schematic_file"
+        | "create:shopping_list_address"
+        | "create:package_address"
+        | "sophisticatedcore:recipe_id"
+        | "sophisticatedbackpacks:loot_table"
+        | "sophisticatedbackpacks:item_name"
+        | "sophisticatedbackpacks:template_location"
+        | "simulated:target" => {
+            let _ = sub.string(32767).ok()?;
+        }
+        // `BlockPos.STREAM_CODEC` (8-byte packed i64)
+        "create:belt_first_shaft"
+        | "create:shaper_brush_params"
+        | "create:track_targeting_item_selected_pos"
+        | "create:schematic_anchor"
+        | "simulated:rope_first_connection" => {
+            let _ = sub.i64().ok()?;
+        }
+        // `UUIDUtil.STREAM_CODEC` (16-byte UUID)
+        "create:toolbox_uuid"
+        | "sophisticatedcore:storage_uuid"
+        | "sophisticatedbackpacks:tier_upgrade_operation_id" => {
+            let _ = sub.uuid().ok()?;
+        }
+        // `COMPOUND_TAG`, `CustomData`, and `.persistent(CODEC)`-only (`fromCodecWithRegistries`)
+        "create:shaper_block_data"
+        | "create:minecart_contraption_data"
+        | "create:train_schedule"
+        | "create:clipboard_copied_values"
+        | "sophisticatedcore:render_info_tag"
+        | "aeronautics:levitating"
+        | "aeronautics:converter"
+        | "offroad:tire"
+        | "simulated:lodestone_compass_tracker"
+        | "simulated:compass_placer"
+        | "simulated:last_player_death_location" => {
+            let _ = read_nbt_raw(&mut sub).ok()?;
+        }
+        // `StreamCodec.unit(Unit.INSTANCE)` (0 bytes)
+        "create:sand_paper_jei" | "create:clipboard_read_only" => {}
+        // `ItemContainerContents.STREAM_CODEC`
+        "create:filter_items"
+        | "create:linked_controller_items"
+        | "create:package_contents"
+        | "sophisticatedcore:cooking_inventory"
+        | "sophisticatedcore:lenient_container" => {
+            skip_item_container_contents_767(&mut sub, remap, registry, depth)?;
+        }
+        // Single optional `ItemStack`
+        "create:sand_paper_polishing"
+        | "sophisticatedcore:input_item"
+        | "sophisticatedcore:result_item" => {
+            skip_optional_item_stack_767(&mut sub, remap, registry, depth)?;
+        }
+        // Create 6.0.x structured components
+        "create:clipboard_content" => {
+            let _clipboard_type = sub.varint().ok()?;
+            skip_clipboard_pages_767(&mut sub, remap, registry, depth)?;
+            let _read_only = sub.bool().ok()?;
+            let _previously_opened_page = sub.varint().ok()?;
+            if sub.bool().ok()? {
+                let _copied = read_nbt_raw(&mut sub).ok()?;
+            }
+        }
+        "create:clipboard_pages" => {
+            skip_clipboard_pages_767(&mut sub, remap, registry, depth)?;
+        }
+        "create:attribute_filter_matched_attributes" => {
+            let n = sub.count(4096).ok()?;
+            if n != 0 {
+                return None;
+            }
+        }
+        "create:track_connecting_from" => {
+            let _pos = sub.i64().ok()?;
+            let _vecs = sub.bytes(72).ok()?;
+        }
+        "create:track_targeting_item_bezier" => {
+            let _pos = sub.i64().ok()?;
+            let _segment = sub.i32().ok()?;
+        }
+        "create:schematic_bounds" => {
+            let _vec3i = sub.bytes(12).ok()?;
+        }
+        "create:toolbox_inventory" => {
+            let map_len = sub.count(256).ok()?;
+            for _ in 0..map_len {
+                let _slot = sub.i32().ok()?;
+                skip_optional_item_stack_767(&mut sub, remap, registry, depth)?;
+            }
+            let _size = sub.i32().ok()?;
+            let filter_len = sub.count(256).ok()?;
+            for _ in 0..filter_len {
+                skip_optional_item_stack_767(&mut sub, remap, registry, depth)?;
+            }
+        }
+        "create:sequenced_assembly" => {
+            let _id = sub.string(32767).ok()?;
+            let _step = sub.i32().ok()?;
+            let _progress = sub.f32().ok()?;
+        }
+        "create:symmetry_wand" => {
+            let _orientation = sub.i32().ok()?;
+            let _pos = sub.bytes(24).ok()?;
+            let _type_name = sub.string(32767).ok()?;
+            let _enable = sub.bool().ok()?;
+        }
+        "create:schematicannon_options" => {
+            let _replace_mode = sub.i32().ok()?;
+            let _skip_missing = sub.bool().ok()?;
+            let _replace_block_entities = sub.bool().ok()?;
+        }
+        "create:package_order_context" => {
+            skip_package_order_with_crafts_767(&mut sub, remap, registry, depth)?;
+        }
+        "create:package_order_data" => {
+            let _order_id = sub.i32().ok()?;
+            let _link_index = sub.i32().ok()?;
+            let _is_final = sub.bool().ok()?;
+            let _fragment_index = sub.i32().ok()?;
+            let _is_final_fragment = sub.bool().ok()?;
+            if sub.bool().ok()? {
+                skip_package_order_with_crafts_767(&mut sub, remap, registry, depth)?;
+            }
+        }
+        "create:auto_request_data" => {
+            skip_package_order_with_crafts_767(&mut sub, remap, registry, depth)?;
+            let _encoded_address = sub.string(32767).ok()?;
+            let _target_pos = sub.i64().ok()?;
+            let _target_dim = sub.string(32767).ok()?;
+            let _is_valid = sub.bool().ok()?;
+        }
+        "create:shopping_list" => {
+            let n = sub.count(4096).ok()?;
+            for _ in 0..n {
+                let _amount = sub.i32().ok()?;
+                let _pos = sub.i64().ok()?;
+            }
+            let _shop_owner = sub.uuid().ok()?;
+            let _shop_network = sub.uuid().ok()?;
+        }
+        "create:click_to_link_data" => {
+            let _pos = sub.i64().ok()?;
+            let _dim = sub.string(32767).ok()?;
+        }
+        // Sophisticated Core 1.21.1 structured components
+        "sophisticatedcore:fluid_contents" => {
+            skip_optional_fluid_stack_767(&mut sub, remap, registry, depth)?;
+        }
+        "sophisticatedcore:fluid_filters" => {
+            let n = sub.count(256).ok()?;
+            for _ in 0..n {
+                skip_optional_fluid_stack_767(&mut sub, remap, registry, depth)?;
+            }
+        }
+        "sophisticatedcore:linked_storage_endpoint" => {
+            let _network = sub.uuid().ok()?;
+            let _endpoint = sub.uuid().ok()?;
+        }
+        "sophisticatedcore:ender_linker_target" => {
+            let _uuid = sub.uuid().ok()?;
+            let _name = read_nbt_raw(&mut sub).ok()?;
+        }
+        "sophisticatedcore:ender_link_pending_craft" => {
+            let _plan = sub.string(32767).ok()?;
+            if sub.bool().ok()? {
+                let _target = sub.uuid().ok()?;
+            }
+        }
+        "sophisticatedcore:filter_attributes"
+        | "sophisticatedcore:input_filter_attributes"
+        | "sophisticatedcore:fuel_filter_attributes" => {
+            // `StreamCodecHelper.ofCollection` uses 4-byte big-endian i32 length.
+            let tag_n = skip_i32_len(&mut sub, 4096)?;
+            for _ in 0..tag_n {
+                let _tag = sub.string(32767).ok()?;
+            }
+            let _match_all_tags = sub.bool().ok()?;
+            let _ignore_durability = sub.bool().ok()?;
+            let _ignore_mod_id = sub.bool().ok()?;
+            let _primary_match = sub.varint().ok()?;
+            let _is_allow_list = sub.bool().ok()?;
+            skip_item_container_contents_767(&mut sub, remap, registry, depth)?;
+            let _match_components = sub.bool().ok()?;
+            let _match_any_tag = sub.bool().ok()?;
+        }
+        "sophisticatedcore:alchemy_filter_attributes" => {
+            let n = sub.count(256).ok()?;
+            for _ in 0..n {
+                skip_optional_item_stack_767(&mut sub, remap, registry, depth)?;
+                let _condition = sub.varint().ok()?;
+                let _value = sub.f32().ok()?;
+            }
+        }
+        "sophisticatedcore:recipes_used" => {
+            let n = sub.count(4096).ok()?;
+            for _ in 0..n {
+                let _recipe = sub.string(32767).ok()?;
+                let _count = sub.i32().ok()?;
+            }
+        }
+        // Sophisticated Backpacks 1.21.1 structured components
+        "sophisticatedbackpacks:sleeping_bag_deployment" => {
+            let _dim = sub.string(32767).ok()?;
+            let _pos = sub.i64().ok()?;
+            let _head_pos = sub.i64().ok()?;
+            let _facing = sub.varint().ok()?;
+            let _bag_uuid = sub.uuid().ok()?;
+        }
+        "sophisticatedbackpacks:target_slots" => {
+            // `StreamCodecHelper.ofMap` uses 4-byte big-endian i32 length.
+            let n = skip_i32_len(&mut sub, 4096)?;
+            for _ in 0..n {
+                let _filter_slot = sub.i32().ok()?;
+                let _target_slot = sub.varint().ok()?;
+            }
         }
         _ => return None,
     }
@@ -963,6 +1423,7 @@ fn translate_added_component_767_to_777(
     added_out: &mut Vec<(i32, Vec<u8>)>,
     hide_tooltip: &mut bool,
     hidden_components: &mut Vec<i32>,
+    stripped_modded: &mut bool,
 ) -> WireResult<bool> {
     let Some(comp_id) = remap.canonical_vanilla_data_component_767(wire_comp_id) else {
         let name = remap
@@ -971,15 +1432,19 @@ fn translate_added_component_767_to_777(
         if let Some(decoded) = registry.decode_data_component(&name, r.rest()) {
             if decoded.consumed <= r.remaining() {
                 let _ = r.bytes(decoded.consumed)?;
+                *stripped_modded = true;
                 for (id_777, bytes) in decoded.translated {
                     upsert_component(added_out, id_777, bytes);
                 }
                 return Ok(true);
             }
         }
-        if let Some(consumed) = skip_builtin_modded_data_component(&name, r.rest()) {
+        if let Some(consumed) =
+            skip_builtin_modded_data_component(&name, r.rest(), remap, registry, depth)
+        {
             if consumed <= r.remaining() {
                 let _ = r.bytes(consumed)?;
+                *stripped_modded = true;
                 return Ok(true);
             }
         }
@@ -1172,7 +1637,12 @@ fn translate_added_component_767_to_777(
             let mut remainder_bytes: Option<Vec<u8>> = None;
             if has_remainder {
                 let mut rw = Writer::new();
-                if !translate_slot_to_template_inner(r, &mut rw, remap, registry, depth + 1)? {
+                let (rem_ok, rem_stripped) =
+                    translate_slot_to_template_inner(r, &mut rw, remap, registry, depth + 1)?;
+                if rem_stripped {
+                    *stripped_modded = true;
+                }
+                if !rem_ok {
                     // Still emit consumable defaults from what we already parsed before desync.
                     let mut cw = Writer::with_capacity(16);
                     cw.f32(eat_seconds);
@@ -1266,7 +1736,12 @@ fn translate_added_component_767_to_777(
             let mut ok = true;
             for _ in 0..n {
                 let mut sw = Writer::new();
-                if !translate_slot_to_template_inner(r, &mut sw, remap, registry, depth + 1)? {
+                let (inner_ok, inner_stripped) =
+                    translate_slot_to_template_inner(r, &mut sw, remap, registry, depth + 1)?;
+                if inner_stripped {
+                    *stripped_modded = true;
+                }
+                if !inner_ok {
                     ok = false;
                     break;
                 }
@@ -1575,7 +2050,11 @@ fn translate_added_component_767_to_777(
             let mut w = Writer::new();
             for i in 0..4 {
                 if let Some(&item_767) = ids.get(i) {
-                    let mapped = remap.remap_item(item_767, registry);
+                    let outcome = remap.remap_item_detailed(item_767, registry);
+                    if outcome.mapped_item.is_some() {
+                        *stripped_modded = true;
+                    }
+                    let mapped = outcome.item_id_777;
                     if mapped > 0 {
                         w.bool(true);
                         w.varint(mapped);
@@ -1614,8 +2093,11 @@ fn translate_added_component_767_to_777(
                 }
                 let item_id = r.varint()?;
                 let outcome = remap.remap_item_detailed(item_id, registry);
-                let (mut added, removed, inner_ok) =
+                let (mut added, removed, inner_ok, inner_stripped) =
                     translate_patch_767_to_777(r, remap, registry, depth + 1)?;
+                if inner_stripped || outcome.mapped_item.is_some() {
+                    *stripped_modded = true;
+                }
                 apply_mapped_item_metadata(&outcome, &mut added, remap);
                 let mut sw = Writer::new();
                 sw.varint(outcome.item_id_777);
@@ -2676,13 +3158,48 @@ mod tests {
         let mut or = Reader::new(&out.data);
         assert_eq!(or.varint().unwrap(), 1);
         assert_eq!(or.varint().unwrap(), 69);
-        assert_eq!(or.varint().unwrap(), 2); // added count
+        assert_eq!(or.varint().unwrap(), 3); // DAMAGE, CUSTOM_MODEL_DATA, CUSTOM_DATA (__nf_bridge_sig)
         assert_eq!(or.varint().unwrap(), 0); // removed count
         assert_eq!(or.varint().unwrap(), id_777::DAMAGE);
         assert_eq!(or.varint().unwrap(), 12);
         assert_eq!(or.varint().unwrap(), id_777::CUSTOM_MODEL_DATA);
         assert_eq!(or.bytes(4).unwrap(), &[0, 0, 0, 0]);
+        assert_eq!(or.varint().unwrap(), id_777::CUSTOM_DATA);
+        let sig1 = match read_nbt_value(&mut or).unwrap() {
+            NbtValue::Compound(map) => match map.get(BRIDGE_SIG_NBT_KEY) {
+                Some(NbtValue::Long(sig)) => *sig,
+                other => panic!("expected Long __nf_bridge_sig, got {other:?}"),
+            },
+            other => panic!("expected CUSTOM_DATA compound, got {other:?}"),
+        };
         assert_eq!(or.remaining(), 0);
+
+        // Distinct raw charge bytes mapped to the same CUSTOM_MODEL_DATA get distinct signatures.
+        let slot2 = make_slot_bytes(42, &[(80, &[12]), (95, &[0x33, 0x44])], &[]);
+        let mut out2 = Writer::new();
+        let meta2 =
+            translate_slot_767_to_777_with_meta(&mut Reader::new(&slot2), &mut out2, &remap, &reg)
+                .unwrap();
+        assert!(meta2.synced);
+        let mut or2 = Reader::new(&out2.data);
+        let _ = or2.varint().unwrap();
+        let _ = or2.varint().unwrap();
+        assert_eq!(or2.varint().unwrap(), 3);
+        assert_eq!(or2.varint().unwrap(), 0);
+        let _ = or2.varint().unwrap();
+        let _ = or2.varint().unwrap();
+        let _ = or2.varint().unwrap();
+        let _ = or2.bytes(4).unwrap();
+        assert_eq!(or2.varint().unwrap(), id_777::CUSTOM_DATA);
+        let sig2 = match read_nbt_value(&mut or2).unwrap() {
+            NbtValue::Compound(map) => match map.get(BRIDGE_SIG_NBT_KEY) {
+                Some(NbtValue::Long(sig)) => *sig,
+                other => panic!("expected Long __nf_bridge_sig, got {other:?}"),
+            },
+            other => panic!("expected CUSTOM_DATA compound, got {other:?}"),
+        };
+        assert_ne!(sig1, sig2);
+        assert!(!meta.fingerprint.matches_fingerprint(&meta2.fingerprint));
 
         // Merchant ItemCost exact components path uses canonical mapping + decoder too.
         let mut cost = Writer::new();
@@ -3324,6 +3841,408 @@ mod tests {
 
         let mut r1 = Reader::new(&out1.data);
         assert_eq!(r1.varint().unwrap(), 2); // count preserved on subsequent slot
+    }
+
+    #[test]
+    fn skips_structured_modded_data_components_preserving_alignment() {
+        let mut remap = RemapTable::new();
+        let comps = [
+            (162, "create:clipboard_content"),
+            (163, "create:filter_items"),
+            (164, "create:toolbox_inventory"),
+            (165, "create:package_order_data"),
+            (166, "sophisticatedcore:filter_attributes"),
+            (167, "sophisticatedcore:fluid_contents"),
+            (168, "sophisticatedbackpacks:target_slots"),
+            (169, "sophisticatedbackpacks:sleeping_bag_deployment"),
+            (170, "aeronautics:levitating"),
+            (171, "simulated:bounciness"),
+            (172, "simulated:target"),
+            (173, "create:clipboard_type"),
+            (174, "sophisticatedcore:ender_link_pending_craft"),
+        ];
+        for (id, name) in comps {
+            remap.record_data_component_type(id, name.to_string());
+        }
+        let reg = BridgeRegistry::default();
+
+        let mut src = Writer::new();
+        // Slot 0 with all 13 modded components + vanilla damage=9
+        src.varint(1); // count
+        src.varint(1); // minecraft:stone
+        src.varint(14); // added
+        src.varint(0); // removed
+
+        // 162: create:clipboard_content (ClipboardType + pages + readOnly + prevPage + opt NBT)
+        src.varint(162);
+        src.varint(1); // WRITTEN
+        src.varint(1); // 1 page
+        src.varint(1); // 1 entry
+        src.bool(true); // checked
+        src.u8(8); // TAG_String "Hello"
+        src.u16(5);
+        src.bytes(b"Hello");
+        // icon ItemStack (non-empty stone with nested bounciness!)
+        src.varint(1);
+        src.varint(1);
+        src.varint(1);
+        src.varint(0);
+        src.varint(171);
+        src.f32(0.5);
+        src.i32(4); // itemAmount
+        src.bool(false); // readOnly
+        src.varint(0); // prevPage
+        src.bool(true); // has copiedValues
+        src.u8(10); // TAG_Compound {}
+        src.u8(0);
+
+        // 163: create:filter_items (ItemContainerContents: 2 slots, 1 empty + 1 stone)
+        src.varint(163);
+        src.varint(2);
+        src.varint(0);
+        src.varint(3);
+        src.varint(1);
+        src.varint(0);
+        src.varint(0);
+
+        // 164: create:toolbox_inventory (map + size + filter list)
+        src.varint(164);
+        src.varint(1); // 1 map entry
+        src.i32(0); // slot 0
+        src.varint(2); // count 2
+        src.varint(1); // stone
+        src.varint(0);
+        src.varint(0);
+        src.i32(8); // size
+        src.varint(1); // 1 filter
+        src.varint(0); // empty
+
+        // 165: create:package_order_data (with PackageOrderWithCrafts)
+        src.varint(165);
+        src.i32(1); // orderId
+        src.i32(2); // linkIndex
+        src.bool(true); // isFinal
+        src.i32(0); // fragmentIndex
+        src.bool(true); // isFinalFragment
+        src.bool(true); // has orderContext
+        src.varint(1); // 1 BigItemStack
+        src.varint(1); // stack count
+        src.varint(1); // stone
+        src.varint(0);
+        src.varint(0);
+        src.varint(64); // big count
+        src.varint(1); // 1 craft
+        src.varint(0); // empty craft pattern
+        src.varint(2); // craft count
+
+        // 166: sophisticatedcore:filter_attributes (4-byte i32 collection len!)
+        src.varint(166);
+        src.i32(1); // 1 tag
+        src.string("minecraft:logs");
+        src.bool(false);
+        src.bool(true);
+        src.bool(false);
+        src.varint(0); // PrimaryMatch::ITEM
+        src.bool(true);
+        src.varint(1); // ItemContainerContents len 1
+        src.varint(0); // empty slot
+        src.bool(false);
+        src.bool(true);
+
+        // 167: sophisticatedcore:fluid_contents (non-empty FluidStack with nested patch)
+        src.varint(167);
+        src.varint(1000); // amount
+        src.varint(1); // fluid id
+        src.varint(1); // 1 added component on fluid
+        src.varint(0); // 0 removed
+        src.varint(171); // simulated:bounciness
+        src.f32(1.0);
+
+        // 168: sophisticatedbackpacks:target_slots (4-byte i32 map len!)
+        src.varint(168);
+        src.i32(2); // 2 entries
+        src.i32(0);
+        src.varint(1); // MAIN_HAND
+        src.i32(1);
+        src.varint(3); // TOOLBAR_1
+
+        // 169: sophisticatedbackpacks:sleeping_bag_deployment
+        src.varint(169);
+        src.string("minecraft:overworld");
+        src.i64(42);
+        src.i64(43);
+        src.varint(2);
+        src.uuid(0xAABB_CCDD_EEFF_0011_2233_4455_6677_8899);
+
+        // 170: aeronautics:levitating (rootless NBT tag)
+        src.varint(170);
+        src.u8(10);
+        src.u8(0);
+
+        // 171: simulated:bounciness (f32)
+        src.varint(171);
+        src.f32(0.75);
+
+        // 172: simulated:target (string)
+        src.varint(172);
+        src.string("simulated:origin");
+
+        // 173: create:clipboard_type (VarInt enum)
+        src.varint(173);
+        src.varint(2);
+
+        // 174: sophisticatedcore:ender_link_pending_craft (string + opt UUID)
+        src.varint(174);
+        src.string("create_primary");
+        src.bool(true);
+        src.uuid(0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00);
+
+        // 3: vanilla minecraft:damage = 9
+        src.varint(3);
+        src.varint(9);
+
+        // Slot 1: stone x5 (must decode identically after skipping all 13 modded components)
+        src.varint(5);
+        src.varint(1);
+        src.varint(0);
+        src.varint(0);
+
+        let mut r = Reader::new(&src.data);
+        let mut out0 = Writer::new();
+        let meta0 = translate_slot_767_to_777_with_meta(&mut r, &mut out0, &remap, &reg).unwrap();
+        assert!(meta0.synced, "slot 0 must stay synced across all structured modded components");
+        assert_eq!(meta0.raw_777, out0.data);
+
+        let mut out1 = Writer::new();
+        let meta1 = translate_slot_767_to_777_with_meta(&mut r, &mut out1, &remap, &reg).unwrap();
+        assert!(meta1.synced);
+        assert_eq!(r.remaining(), 0);
+
+        let mut r0 = Reader::new(&out0.data);
+        assert_eq!(r0.varint().unwrap(), 1);
+        let _ = r0.varint().unwrap();
+        assert_eq!(r0.varint().unwrap(), 2); // DAMAGE + synthesized CUSTOM_DATA (__nf_bridge_sig)
+        assert_eq!(r0.varint().unwrap(), 0);
+        assert_eq!(r0.varint().unwrap(), id_777::DAMAGE);
+        assert_eq!(r0.varint().unwrap(), 9);
+        assert_eq!(r0.varint().unwrap(), id_777::CUSTOM_DATA);
+        match read_nbt_value(&mut r0).unwrap() {
+            NbtValue::Compound(map) => {
+                assert!(matches!(map.get(BRIDGE_SIG_NBT_KEY), Some(NbtValue::Long(_))));
+                assert_eq!(map.len(), 1);
+            }
+            other => panic!("expected CUSTOM_DATA compound with signature, got {other:?}"),
+        }
+        assert_eq!(r0.remaining(), 0);
+
+        let mut r1 = Reader::new(&out1.data);
+        assert_eq!(r1.varint().unwrap(), 5);
+        let _ = r1.varint().unwrap();
+        assert_eq!(r1.varint().unwrap(), 0);
+        assert_eq!(r1.varint().unwrap(), 0);
+        assert_eq!(r1.remaining(), 0);
+    }
+
+    #[test]
+    fn bridge_signature_distinguishes_stripped_components_and_strips_on_fallback() {
+        let mut remap = RemapTable::new();
+        remap.record_data_component_type(85, "sophisticatedcore:storage_uuid".to_string());
+        let reg = BridgeRegistry::new();
+
+        let make_slot_with_uuid = |count: i32, uuid: u128, extra_custom: Option<&str>| {
+            let mut w = Writer::new();
+            w.varint(count);
+            w.varint(1); // stone
+            let added = if extra_custom.is_some() { 2 } else { 1 };
+            w.varint(added);
+            w.varint(0);
+            if let Some(tag) = extra_custom {
+                w.varint(0); // custom_data
+                let mut m = BTreeMap::new();
+                m.insert("owner".to_owned(), NbtValue::String(tag.to_owned()));
+                write_nbt_value(&mut w, &NbtValue::Compound(m));
+            }
+            w.varint(85);
+            w.uuid(uuid);
+            w.data
+        };
+
+        let a1 = make_slot_with_uuid(1, 0x1111_1111_1111_1111_1111_1111_1111_1111, None);
+        let a4 = make_slot_with_uuid(4, 0x1111_1111_1111_1111_1111_1111_1111_1111, None);
+        let b1 = make_slot_with_uuid(1, 0x2222_2222_2222_2222_2222_2222_2222_2222, None);
+
+        let mut out_a1 = Writer::new();
+        let meta_a1 =
+            translate_slot_767_to_777_with_meta(&mut Reader::new(&a1), &mut out_a1, &remap, &reg)
+                .unwrap();
+        let mut out_a4 = Writer::new();
+        let meta_a4 =
+            translate_slot_767_to_777_with_meta(&mut Reader::new(&a4), &mut out_a4, &remap, &reg)
+                .unwrap();
+        let mut out_b1 = Writer::new();
+        let meta_b1 =
+            translate_slot_767_to_777_with_meta(&mut Reader::new(&b1), &mut out_b1, &remap, &reg)
+                .unwrap();
+
+        assert!(meta_a1.fingerprint.matches_fingerprint(&meta_a4.fingerprint));
+        assert!(!meta_a1.fingerprint.matches_fingerprint(&meta_b1.fingerprint));
+
+        // Verify fallback_767 strips __nf_bridge_sig when sole key.
+        let mut sig_only_nbt = BTreeMap::new();
+        sig_only_nbt.insert(BRIDGE_SIG_NBT_KEY.to_owned(), NbtValue::Long(42));
+        let mut cd_only = Writer::new();
+        write_nbt_value(&mut cd_only, &NbtValue::Compound(sig_only_nbt));
+
+        let mut delim = Writer::new();
+        delim.varint(1);
+        delim.varint(1); // stone
+        delim.varint(1);
+        delim.varint(0);
+        delim.varint(id_777::CUSTOM_DATA);
+        delim.varint(cd_only.data.len() as i32);
+        delim.bytes(&cd_only.data);
+        let mut fb_only = Writer::new();
+        translate_delimited_slot_777_to_767(&mut Reader::new(&delim.data), &mut fb_only, &remap, &reg)
+            .unwrap();
+        let mut r_only = Reader::new(&fb_only.data);
+        assert_eq!(r_only.varint().unwrap(), 1);
+        assert_eq!(r_only.varint().unwrap(), 1);
+        assert_eq!(r_only.varint().unwrap(), 0); // CUSTOM_DATA omitted
+        assert_eq!(r_only.varint().unwrap(), 0);
+        assert_eq!(r_only.remaining(), 0);
+
+        // Verify fallback_767 strips __nf_bridge_sig while preserving coexisting custom_data keys.
+        let a_coexist = make_slot_with_uuid(1, 0x3333_3333_3333_3333_3333_3333_3333_3333, Some("alex"));
+        let mut out_coexist = Writer::new();
+        let _ = translate_slot_767_to_777_with_meta(
+            &mut Reader::new(&a_coexist),
+            &mut out_coexist,
+            &remap,
+            &reg,
+        )
+        .unwrap();
+        let mut rc = Reader::new(&out_coexist.data);
+        let _ = rc.varint().unwrap();
+        let _ = rc.varint().unwrap();
+        assert_eq!(rc.varint().unwrap(), 1);
+        assert_eq!(rc.varint().unwrap(), 0);
+        assert_eq!(rc.varint().unwrap(), id_777::CUSTOM_DATA);
+        let cd_bytes = rc.rest().to_vec();
+        let mut delim2 = Writer::new();
+        delim2.varint(1);
+        delim2.varint(1);
+        delim2.varint(1);
+        delim2.varint(0);
+        delim2.varint(id_777::CUSTOM_DATA);
+        delim2.varint(cd_bytes.len() as i32);
+        delim2.bytes(&cd_bytes);
+        let mut fb_coexist = Writer::new();
+        translate_delimited_slot_777_to_767(&mut Reader::new(&delim2.data), &mut fb_coexist, &remap, &reg)
+            .unwrap();
+        let mut r_co = Reader::new(&fb_coexist.data);
+        assert_eq!(r_co.varint().unwrap(), 1);
+        assert_eq!(r_co.varint().unwrap(), 1);
+        assert_eq!(r_co.varint().unwrap(), 1);
+        assert_eq!(r_co.varint().unwrap(), 0);
+        assert_eq!(r_co.varint().unwrap(), 0); // 767 custom_data
+        match read_nbt_value(&mut r_co).unwrap() {
+            NbtValue::Compound(map) => {
+                assert!(!map.contains_key(BRIDGE_SIG_NBT_KEY));
+                assert_eq!(map.get("owner"), Some(&NbtValue::String("alex".to_owned())));
+            }
+            other => panic!("expected Compound with owner preserved, got {other:?}"),
+        }
+        assert_eq!(r_co.remaining(), 0);
+    }
+
+    #[test]
+    fn nested_container_and_bundle_propagate_stripped_identity_to_parent() {
+        let mut remap = RemapTable::new();
+        remap.record_item(2010, "sophisticatedbackpacks:backpack".to_string());
+        remap.record_data_component_type(85, "sophisticatedcore:storage_uuid".to_string());
+        let reg = BridgeRegistry::new();
+
+        let make_parent = |comp_767: i32, uuid: u128| {
+            let mut inner = Writer::new();
+            inner.varint(1);
+            inner.varint(2010);
+            inner.varint(1);
+            inner.varint(0);
+            inner.varint(85);
+            inner.uuid(uuid);
+
+            let mut list = Writer::new();
+            list.varint(1);
+            list.bytes(&inner.data);
+
+            let mut outer = Writer::new();
+            outer.varint(1);
+            outer.varint(1); // stone parent
+            outer.varint(1);
+            outer.varint(0);
+            outer.varint(comp_767);
+            outer.bytes(&list.data);
+            outer.data
+        };
+
+        let extract_sig = |encoded: &[u8]| -> i64 {
+            let mut r = Reader::new(encoded);
+            let _ = r.varint().unwrap(); // count
+            let _ = r.varint().unwrap(); // item_id
+            let added = r.varint().unwrap();
+            assert_eq!(r.varint().unwrap(), 0);
+            let mut found = None;
+            for _ in 0..added {
+                let comp = r.varint().unwrap();
+                match comp {
+                    id_777::CONTAINER | id_777::BUNDLE_CONTENTS => {
+                        // Skip the single nested template payload using remaining length isn't framed,
+                        // so check CUSTOM_DATA is appended last when we stop on it.
+                        let _ = r.take_rest();
+                        break;
+                    }
+                    id_777::CUSTOM_DATA => {
+                        if let NbtValue::Compound(m) = read_nbt_value(&mut r).unwrap() {
+                            if let Some(NbtValue::Long(sig)) = m.get(BRIDGE_SIG_NBT_KEY) {
+                                found = Some(*sig);
+                            }
+                        }
+                    }
+                    _ => panic!("unexpected component {comp}"),
+                }
+            }
+            if found.is_none() {
+                // CUSTOM_DATA sits at the tail right after the nested list (1 tag byte 0x0A + key + Long + 0x00).
+                let needle = BRIDGE_SIG_NBT_KEY.as_bytes();
+                let pos = encoded
+                    .windows(needle.len())
+                    .rposition(|w| w == needle)
+                    .expect("parent must contain __nf_bridge_sig in CUSTOM_DATA");
+                let start = pos + needle.len();
+                let sig = i64::from_be_bytes(encoded[start..start + 8].try_into().unwrap());
+                found = Some(sig);
+            }
+            found.unwrap()
+        };
+
+        let u1 = 0x1111_1111_1111_1111_1111_1111_1111_1111;
+        let u2 = 0x2222_2222_2222_2222_2222_2222_2222_2222;
+
+        for comp_767 in [52, 30] {
+            let p1 = make_parent(comp_767, u1);
+            let p2 = make_parent(comp_767, u2);
+            let mut o1 = Writer::new();
+            let mut o2 = Writer::new();
+            let m1 =
+                translate_slot_767_to_777_with_meta(&mut Reader::new(&p1), &mut o1, &remap, &reg)
+                    .unwrap();
+            let m2 =
+                translate_slot_767_to_777_with_meta(&mut Reader::new(&p2), &mut o2, &remap, &reg)
+                    .unwrap();
+            assert!(m1.synced && m2.synced);
+            assert_ne!(extract_sig(&o1.data), extract_sig(&o2.data));
+            assert!(!m1.fingerprint.matches_fingerprint(&m2.fingerprint));
+        }
     }
 
 }

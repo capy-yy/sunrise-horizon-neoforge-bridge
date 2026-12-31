@@ -229,11 +229,17 @@ pub struct ComponentFingerprint {
     pub added: Vec<(i32, Option<i32>)>,
     /// Removed `777` component IDs.
     pub removed: Vec<i32>,
+    /// Raw wire payloads `(component_id_777, bytes)` for added components without a CRC32C hash.
+    pub unhashed_payloads: Vec<(i32, Vec<u8>)>,
 }
 
 impl ComponentFingerprint {
     pub fn empty() -> Self {
         Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
     }
 
     /// Return `true` when `hashed` matches the component IDs and known CRC32C hashes of this patch.
@@ -253,6 +259,40 @@ impl ComponentFingerprint {
             match expected_hash {
                 Some(expected) => expected == actual_hash,
                 None => true,
+            }
+        })
+    }
+
+    /// Return `true` when `other` has the exact same persistent added/removed component set and
+    /// matching CRC32C hashes (or identical raw payloads when a hash is unavailable).
+    /// Used for Creative mode `DelimitedSlot` matching.
+    pub fn matches_fingerprint(&self, other: &ComponentFingerprint) -> bool {
+        if self.added.len() != other.added.len() || self.removed.len() != other.removed.len() {
+            return false;
+        }
+        if !self.removed.iter().all(|id| other.removed.contains(id)) {
+            return false;
+        }
+        self.added.iter().all(|(id, expected_hash)| {
+            let Some((_, actual_hash)) = other.added.iter().find(|(k, _)| k == id) else {
+                return false;
+            };
+            match (expected_hash, actual_hash) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => {
+                    let a = self
+                        .unhashed_payloads
+                        .iter()
+                        .find(|(k, _)| k == id)
+                        .map(|(_, bytes)| bytes.as_slice());
+                    let b = other
+                        .unhashed_payloads
+                        .iter()
+                        .find(|(k, _)| k == id)
+                        .map(|(_, bytes)| bytes.as_slice());
+                    matches!((a, b), (Some(a), Some(b)) if a == b)
+                }
+                (Some(_), None) | (None, Some(_)) => false,
             }
         })
     }
@@ -332,12 +372,17 @@ pub fn fingerprint_777_patch(
     remap: &RemapTable,
 ) -> ComponentFingerprint {
     let mut fp_added = Vec::with_capacity(added.len());
+    let mut unhashed_payloads = Vec::new();
     for (id, bytes) in added {
         if is_transient_777(*id) {
             continue;
         }
+        let wire_id = item::wire_component_id_up(*id, remap.target);
         let hash = hash_component_777(*id, bytes, remap).map(HashCode::as_int);
-        fp_added.push((item::wire_component_id_up(*id, remap.target), hash));
+        if hash.is_none() {
+            unhashed_payloads.push((wire_id, bytes.clone()));
+        }
+        fp_added.push((wire_id, hash));
     }
     let mut fp_removed = Vec::with_capacity(removed.len());
     for &id in removed {
@@ -352,6 +397,7 @@ pub fn fingerprint_777_patch(
     ComponentFingerprint {
         added: fp_added,
         removed: fp_removed,
+        unhashed_payloads,
     }
 }
 
@@ -875,7 +921,7 @@ fn component_777_name(id: i32) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::Writer;
+    use crate::wire::{write_nbt_value, Writer};
 
     #[test]
     fn crc32c_and_hash_ops_match_sunrise_vectors() {
@@ -914,5 +960,38 @@ mod tests {
         ew.varint(crate::vanilla_registries::vanilla_sound_name_to_777("minecraft:item.shears.snip").unwrap() + 1);
         let efp = fingerprint_777_patch(&[(id_777::EQUIPPABLE, ew.data)], &[], &remap);
         assert_eq!(efp.added, vec![(id_777::EQUIPPABLE, Some(-352_294_351))]);
+    }
+
+    #[test]
+    fn matches_fingerprint_compares_unhashed_payloads_instead_of_wildcarding() {
+        let remap = RemapTable::new();
+        let make_recipes = |recipe: &str| {
+            let mut w = Writer::new();
+            write_nbt_value(&mut w, &NbtValue::List(vec![NbtValue::String(recipe.to_owned())]));
+            w.data
+        };
+        let torch = fingerprint_777_patch(
+            &[(id_777::RECIPES, make_recipes("minecraft:torch"))],
+            &[],
+            &remap,
+        );
+        let torch_dup = fingerprint_777_patch(
+            &[(id_777::RECIPES, make_recipes("minecraft:torch"))],
+            &[],
+            &remap,
+        );
+        let lever = fingerprint_777_patch(
+            &[(id_777::RECIPES, make_recipes("minecraft:lever"))],
+            &[],
+            &remap,
+        );
+
+        assert_eq!(torch.added, vec![(id_777::RECIPES, None)]);
+        assert!(torch.matches_fingerprint(&torch_dup));
+        assert!(!torch.matches_fingerprint(&lever));
+
+        let mut missing_payload = torch.clone();
+        missing_payload.unhashed_payloads.clear();
+        assert!(!torch.matches_fingerprint(&missing_payload));
     }
 }
