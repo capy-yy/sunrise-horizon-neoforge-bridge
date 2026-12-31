@@ -385,7 +385,7 @@ pub fn translate_slot_to_template_767_to_777(
     remap: &RemapTable,
     registry: &BridgeRegistry,
 ) -> WireResult<bool> {
-    translate_slot_to_template_inner(r, w, remap, registry, 0)
+    Ok(translate_slot_to_template_inner(r, w, remap, registry, 0)?.0)
 }
 
 fn translate_slot_to_template_inner(
@@ -394,7 +394,7 @@ fn translate_slot_to_template_inner(
     remap: &RemapTable,
     registry: &BridgeRegistry,
     depth: usize,
-) -> WireResult<bool> {
+) -> WireResult<(bool, bool)> {
     if depth >= MAX_SLOT_DEPTH {
         diag::warn_once(
             "slot_depth_exceeded",
@@ -404,7 +404,7 @@ fn translate_slot_to_template_inner(
             ),
         );
         let _ = r.take_rest();
-        return Ok(false);
+        return Ok((false, false));
     }
     let count = r.varint()?;
     if count <= 0 {
@@ -414,13 +414,14 @@ fn translate_slot_to_template_inner(
     }
     let item_id = r.varint()?;
     let outcome = remap.remap_item_detailed(item_id, registry);
-    let (mut added, removed, synced, _) = translate_patch_767_to_777(r, remap, registry, depth)?;
+    let (mut added, removed, synced, inner_stripped) =
+        translate_patch_767_to_777(r, remap, registry, depth)?;
     apply_mapped_item_metadata(&outcome, &mut added, remap);
 
     w.varint(outcome.item_id_777);
     w.varint(count);
     write_patch_for_target(w, &added, &removed, remap.target);
-    Ok(synced)
+    Ok((synced, inner_stripped || outcome.mapped_item.is_some()))
 }
 
 /// Decode a `777`/`779` `HashedStack` (`Option<HashedSlot>`), deduplicating keys per `HashedPatchMap`.
@@ -1431,9 +1432,7 @@ fn translate_added_component_767_to_777(
         if let Some(decoded) = registry.decode_data_component(&name, r.rest()) {
             if decoded.consumed <= r.remaining() {
                 let _ = r.bytes(decoded.consumed)?;
-                if decoded.translated.is_empty() {
-                    *stripped_modded = true;
-                }
+                *stripped_modded = true;
                 for (id_777, bytes) in decoded.translated {
                     upsert_component(added_out, id_777, bytes);
                 }
@@ -1638,7 +1637,12 @@ fn translate_added_component_767_to_777(
             let mut remainder_bytes: Option<Vec<u8>> = None;
             if has_remainder {
                 let mut rw = Writer::new();
-                if !translate_slot_to_template_inner(r, &mut rw, remap, registry, depth + 1)? {
+                let (rem_ok, rem_stripped) =
+                    translate_slot_to_template_inner(r, &mut rw, remap, registry, depth + 1)?;
+                if rem_stripped {
+                    *stripped_modded = true;
+                }
+                if !rem_ok {
                     // Still emit consumable defaults from what we already parsed before desync.
                     let mut cw = Writer::with_capacity(16);
                     cw.f32(eat_seconds);
@@ -1732,7 +1736,12 @@ fn translate_added_component_767_to_777(
             let mut ok = true;
             for _ in 0..n {
                 let mut sw = Writer::new();
-                if !translate_slot_to_template_inner(r, &mut sw, remap, registry, depth + 1)? {
+                let (inner_ok, inner_stripped) =
+                    translate_slot_to_template_inner(r, &mut sw, remap, registry, depth + 1)?;
+                if inner_stripped {
+                    *stripped_modded = true;
+                }
+                if !inner_ok {
                     ok = false;
                     break;
                 }
@@ -2041,7 +2050,11 @@ fn translate_added_component_767_to_777(
             let mut w = Writer::new();
             for i in 0..4 {
                 if let Some(&item_767) = ids.get(i) {
-                    let mapped = remap.remap_item(item_767, registry);
+                    let outcome = remap.remap_item_detailed(item_767, registry);
+                    if outcome.mapped_item.is_some() {
+                        *stripped_modded = true;
+                    }
+                    let mapped = outcome.item_id_777;
                     if mapped > 0 {
                         w.bool(true);
                         w.varint(mapped);
@@ -2080,8 +2093,11 @@ fn translate_added_component_767_to_777(
                 }
                 let item_id = r.varint()?;
                 let outcome = remap.remap_item_detailed(item_id, registry);
-                let (mut added, removed, inner_ok, _) =
+                let (mut added, removed, inner_ok, inner_stripped) =
                     translate_patch_767_to_777(r, remap, registry, depth + 1)?;
+                if inner_stripped || outcome.mapped_item.is_some() {
+                    *stripped_modded = true;
+                }
                 apply_mapped_item_metadata(&outcome, &mut added, remap);
                 let mut sw = Writer::new();
                 sw.varint(outcome.item_id_777);
@@ -3142,13 +3158,48 @@ mod tests {
         let mut or = Reader::new(&out.data);
         assert_eq!(or.varint().unwrap(), 1);
         assert_eq!(or.varint().unwrap(), 69);
-        assert_eq!(or.varint().unwrap(), 2); // added count
+        assert_eq!(or.varint().unwrap(), 3); // DAMAGE, CUSTOM_MODEL_DATA, CUSTOM_DATA (__nf_bridge_sig)
         assert_eq!(or.varint().unwrap(), 0); // removed count
         assert_eq!(or.varint().unwrap(), id_777::DAMAGE);
         assert_eq!(or.varint().unwrap(), 12);
         assert_eq!(or.varint().unwrap(), id_777::CUSTOM_MODEL_DATA);
         assert_eq!(or.bytes(4).unwrap(), &[0, 0, 0, 0]);
+        assert_eq!(or.varint().unwrap(), id_777::CUSTOM_DATA);
+        let sig1 = match read_nbt_value(&mut or).unwrap() {
+            NbtValue::Compound(map) => match map.get(BRIDGE_SIG_NBT_KEY) {
+                Some(NbtValue::Long(sig)) => *sig,
+                other => panic!("expected Long __nf_bridge_sig, got {other:?}"),
+            },
+            other => panic!("expected CUSTOM_DATA compound, got {other:?}"),
+        };
         assert_eq!(or.remaining(), 0);
+
+        // Distinct raw charge bytes mapped to the same CUSTOM_MODEL_DATA get distinct signatures.
+        let slot2 = make_slot_bytes(42, &[(80, &[12]), (95, &[0x33, 0x44])], &[]);
+        let mut out2 = Writer::new();
+        let meta2 =
+            translate_slot_767_to_777_with_meta(&mut Reader::new(&slot2), &mut out2, &remap, &reg)
+                .unwrap();
+        assert!(meta2.synced);
+        let mut or2 = Reader::new(&out2.data);
+        let _ = or2.varint().unwrap();
+        let _ = or2.varint().unwrap();
+        assert_eq!(or2.varint().unwrap(), 3);
+        assert_eq!(or2.varint().unwrap(), 0);
+        let _ = or2.varint().unwrap();
+        let _ = or2.varint().unwrap();
+        let _ = or2.varint().unwrap();
+        let _ = or2.bytes(4).unwrap();
+        assert_eq!(or2.varint().unwrap(), id_777::CUSTOM_DATA);
+        let sig2 = match read_nbt_value(&mut or2).unwrap() {
+            NbtValue::Compound(map) => match map.get(BRIDGE_SIG_NBT_KEY) {
+                Some(NbtValue::Long(sig)) => *sig,
+                other => panic!("expected Long __nf_bridge_sig, got {other:?}"),
+            },
+            other => panic!("expected CUSTOM_DATA compound, got {other:?}"),
+        };
+        assert_ne!(sig1, sig2);
+        assert!(!meta.fingerprint.matches_fingerprint(&meta2.fingerprint));
 
         // Merchant ItemCost exact components path uses canonical mapping + decoder too.
         let mut cost = Writer::new();
@@ -4102,6 +4153,96 @@ mod tests {
             other => panic!("expected Compound with owner preserved, got {other:?}"),
         }
         assert_eq!(r_co.remaining(), 0);
+    }
+
+    #[test]
+    fn nested_container_and_bundle_propagate_stripped_identity_to_parent() {
+        let mut remap = RemapTable::new();
+        remap.record_item(2010, "sophisticatedbackpacks:backpack".to_string());
+        remap.record_data_component_type(85, "sophisticatedcore:storage_uuid".to_string());
+        let reg = BridgeRegistry::new();
+
+        let make_parent = |comp_767: i32, uuid: u128| {
+            let mut inner = Writer::new();
+            inner.varint(1);
+            inner.varint(2010);
+            inner.varint(1);
+            inner.varint(0);
+            inner.varint(85);
+            inner.uuid(uuid);
+
+            let mut list = Writer::new();
+            list.varint(1);
+            list.bytes(&inner.data);
+
+            let mut outer = Writer::new();
+            outer.varint(1);
+            outer.varint(1); // stone parent
+            outer.varint(1);
+            outer.varint(0);
+            outer.varint(comp_767);
+            outer.bytes(&list.data);
+            outer.data
+        };
+
+        let extract_sig = |encoded: &[u8]| -> i64 {
+            let mut r = Reader::new(encoded);
+            let _ = r.varint().unwrap(); // count
+            let _ = r.varint().unwrap(); // item_id
+            let added = r.varint().unwrap();
+            assert_eq!(r.varint().unwrap(), 0);
+            let mut found = None;
+            for _ in 0..added {
+                let comp = r.varint().unwrap();
+                match comp {
+                    id_777::CONTAINER | id_777::BUNDLE_CONTENTS => {
+                        // Skip the single nested template payload using remaining length isn't framed,
+                        // so check CUSTOM_DATA is appended last when we stop on it.
+                        let _ = r.take_rest();
+                        break;
+                    }
+                    id_777::CUSTOM_DATA => {
+                        if let NbtValue::Compound(m) = read_nbt_value(&mut r).unwrap() {
+                            if let Some(NbtValue::Long(sig)) = m.get(BRIDGE_SIG_NBT_KEY) {
+                                found = Some(*sig);
+                            }
+                        }
+                    }
+                    _ => panic!("unexpected component {comp}"),
+                }
+            }
+            if found.is_none() {
+                // CUSTOM_DATA sits at the tail right after the nested list (1 tag byte 0x0A + key + Long + 0x00).
+                let needle = BRIDGE_SIG_NBT_KEY.as_bytes();
+                let pos = encoded
+                    .windows(needle.len())
+                    .rposition(|w| w == needle)
+                    .expect("parent must contain __nf_bridge_sig in CUSTOM_DATA");
+                let start = pos + needle.len();
+                let sig = i64::from_be_bytes(encoded[start..start + 8].try_into().unwrap());
+                found = Some(sig);
+            }
+            found.unwrap()
+        };
+
+        let u1 = 0x1111_1111_1111_1111_1111_1111_1111_1111;
+        let u2 = 0x2222_2222_2222_2222_2222_2222_2222_2222;
+
+        for comp_767 in [52, 30] {
+            let p1 = make_parent(comp_767, u1);
+            let p2 = make_parent(comp_767, u2);
+            let mut o1 = Writer::new();
+            let mut o2 = Writer::new();
+            let m1 =
+                translate_slot_767_to_777_with_meta(&mut Reader::new(&p1), &mut o1, &remap, &reg)
+                    .unwrap();
+            let m2 =
+                translate_slot_767_to_777_with_meta(&mut Reader::new(&p2), &mut o2, &remap, &reg)
+                    .unwrap();
+            assert!(m1.synced && m2.synced);
+            assert_ne!(extract_sig(&o1.data), extract_sig(&o2.data));
+            assert!(!m1.fingerprint.matches_fingerprint(&m2.fingerprint));
+        }
     }
 
 }

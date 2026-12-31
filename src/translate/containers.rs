@@ -2063,4 +2063,151 @@ mod tests {
         .unwrap();
         assert_eq!(cache.resolve_and_apply_creative_slot(38, torch_req), torch_raw);
     }
+
+    #[test]
+    fn creative_swap_preserves_nested_container_and_lossy_decoder_identities() {
+        // Subtest A (Finding #7): nested CONTAINER (52) items differing only in stripped storage_uuid.
+        let mut remap = RemapTable::new();
+        remap.record_item(2010, "sophisticatedbackpacks:backpack".to_string());
+        remap.record_data_component_type(85, "sophisticatedcore:storage_uuid".to_string());
+        let magenta_777 = vanilla_item_name_to_777("minecraft:magenta_concrete").unwrap();
+        let shulker_777 = vanilla_item_name_to_777("minecraft:shulker_box").unwrap();
+        let shulker_767 = map_vanilla_item_777_to_767(shulker_777).unwrap();
+        let mut reg = BridgeRegistry::new();
+        reg.register_extended_item_mapper(
+            "sophisticatedbackpacks".into(),
+            Arc::new(move |id| {
+                Some(crate::api::MappedItem::new(magenta_777).with_lore(vec![id.to_owned()]))
+            }),
+        );
+
+        let make_shulker = |uuid: u128| {
+            let mut inner = Writer::new();
+            inner.varint(1);
+            inner.varint(2010);
+            inner.varint(1);
+            inner.varint(0);
+            inner.varint(85);
+            inner.uuid(uuid);
+
+            let mut container = Writer::new();
+            container.varint(1);
+            container.bytes(&inner.data);
+
+            let mut outer = Writer::new();
+            outer.varint(1);
+            outer.varint(shulker_767);
+            outer.varint(1);
+            outer.varint(0);
+            outer.varint(52); // CONTAINER
+            outer.bytes(&container.data);
+            outer.data
+        };
+        let make_set_slot = |slot: i16, raw: &[u8]| {
+            let mut w = Writer::new();
+            w.i8(0);
+            w.varint(1);
+            w.i16(slot);
+            w.bytes(raw);
+            w.data
+        };
+        let make_plain = |item_767: i32| {
+            let mut w = Writer::new();
+            w.varint(1);
+            w.varint(item_767);
+            w.varint(0);
+            w.varint(0);
+            w.data
+        };
+
+        let shulker_a = make_shulker(0x1111_1111_1111_1111_1111_1111_1111_1111);
+        let shulker_b = make_shulker(0x2222_2222_2222_2222_2222_2222_2222_2222);
+
+        let mut cache = ContainerShadowCache::new();
+        translate_container_set_slot_767_to_777(&make_set_slot(10, &shulker_a), &mut cache, &remap, &reg).unwrap();
+        translate_container_set_slot_767_to_777(&make_set_slot(36, &shulker_b), &mut cache, &remap, &reg).unwrap();
+
+        let fp_a = cache.containers[&0][10].fingerprint.clone();
+        let fp_b = cache.containers[&0][36].fingerprint.clone();
+        assert_ne!(fp_a, fp_b);
+
+        let req_b = item::ParsedDelimitedSlot777 {
+            count: 1,
+            item_id_777: shulker_777,
+            fingerprint: fp_b,
+            fallback_767: make_plain(shulker_767),
+            raw_777: cache.containers[&0][36].raw_777.clone(),
+        };
+        let req_a = item::ParsedDelimitedSlot777 {
+            count: 1,
+            item_id_777: shulker_777,
+            fingerprint: fp_a,
+            fallback_767: make_plain(shulker_767),
+            raw_777: cache.containers[&0][10].raw_777.clone(),
+        };
+        assert_eq!(cache.resolve_and_apply_creative_slot(10, Some(req_b)), shulker_b);
+        assert_eq!(cache.resolve_and_apply_creative_slot(36, Some(req_a)), shulker_a);
+        assert_eq!(cache.containers[&0][10].raw_767, shulker_b);
+        assert_eq!(cache.containers[&0][36].raw_767, shulker_a);
+
+        // Subtest B (Finding #8): lossy DataComponentDecoder mapping distinct charges to identical output.
+        let mut remap_b = RemapTable::new();
+        remap_b.record_data_component_type(95, "modx:charge".to_string());
+        let mut reg_b = BridgeRegistry::new();
+        reg_b.register_data_component_decoder(
+            "modx".to_owned(),
+            Arc::new(|name, rest| {
+                if name == "modx:charge" && rest.len() >= 2 {
+                    Some(crate::api::DecodedComponent::translate(
+                        2,
+                        item::id_777::CUSTOM_MODEL_DATA,
+                        vec![0, 0, 0, 0],
+                    ))
+                } else {
+                    None
+                }
+            }),
+        );
+        let stone_777 = vanilla_item_name_to_777("minecraft:stone").unwrap();
+        let stone_767 = map_vanilla_item_777_to_767(stone_777).unwrap();
+        let make_charged = |bytes: [u8; 2]| {
+            let mut w = Writer::new();
+            w.varint(1);
+            w.varint(stone_767);
+            w.varint(1);
+            w.varint(0);
+            w.varint(95);
+            w.bytes(&bytes);
+            w.data
+        };
+        let charged_a = make_charged([0x11, 0x22]);
+        let charged_b = make_charged([0x33, 0x44]);
+
+        let mut cache_b = ContainerShadowCache::new();
+        translate_container_set_slot_767_to_777(&make_set_slot(10, &charged_a), &mut cache_b, &remap_b, &reg_b).unwrap();
+        translate_container_set_slot_767_to_777(&make_set_slot(36, &charged_b), &mut cache_b, &remap_b, &reg_b).unwrap();
+
+        let cfp_a = cache_b.containers[&0][10].fingerprint.clone();
+        let cfp_b = cache_b.containers[&0][36].fingerprint.clone();
+        assert_ne!(cfp_a, cfp_b);
+
+        let creq_b = item::ParsedDelimitedSlot777 {
+            count: 1,
+            item_id_777: stone_777,
+            fingerprint: cfp_b,
+            fallback_767: make_plain(stone_767),
+            raw_777: cache_b.containers[&0][36].raw_777.clone(),
+        };
+        let creq_a = item::ParsedDelimitedSlot777 {
+            count: 1,
+            item_id_777: stone_777,
+            fingerprint: cfp_a,
+            fallback_767: make_plain(stone_767),
+            raw_777: cache_b.containers[&0][10].raw_777.clone(),
+        };
+        assert_eq!(cache_b.resolve_and_apply_creative_slot(10, Some(creq_b)), charged_b);
+        assert_eq!(cache_b.resolve_and_apply_creative_slot(36, Some(creq_a)), charged_a);
+        assert_eq!(cache_b.containers[&0][10].raw_767, charged_b);
+        assert_eq!(cache_b.containers[&0][36].raw_767, charged_a);
+    }
 }
