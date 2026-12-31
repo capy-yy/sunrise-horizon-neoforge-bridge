@@ -876,13 +876,18 @@ fn sanitize_item_template(
     let placeholder_id = "minecraft:magenta_concrete".to_owned();
     let mut cmap = components.unwrap_or_default();
     if !cmap.contains_key("minecraft:custom_name") && !cmap.contains_key("minecraft:item_name") {
+        cmap.remove("!minecraft:item_name");
         cmap.insert(
             "minecraft:item_name".to_owned(),
             NbtValue::String(crate::translate::item::humanize_resource_id(&orig_id)),
         );
     }
+    cmap.remove("!minecraft:lore");
     let lore = match cmap.remove("minecraft:lore") {
         Some(NbtValue::List(mut lines)) => {
+            if lines.len() >= 256 {
+                lines.truncate(255);
+            }
             lines.push(NbtValue::String(orig_id));
             NbtValue::List(normalize_text_list(lines, false))
         }
@@ -2618,6 +2623,92 @@ mod tests {
                                         s("create:copper_backtank"),
                                     ]),
                                 ),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])
+        );
+
+        // show_item: modded item with 256 lore lines stays capped at 256 and retains orig_id
+        let input_lore: Vec<NbtValue> = (0..256).map(|i| s(&format!("L{i}"))).collect();
+        let mut expected_lore: Vec<NbtValue> = (0..255).map(|i| s(&format!("L{i}"))).collect();
+        expected_lore.push(s("create:wrench"));
+        assert_eq!(
+            roundtrip(compound([
+                ("text", s("modded_256")),
+                (
+                    "hoverEvent",
+                    compound([
+                        ("action", s("show_item")),
+                        (
+                            "contents",
+                            compound([
+                                ("id", s("create:wrench")),
+                                (
+                                    "components",
+                                    compound([("minecraft:lore", NbtValue::List(input_lore))]),
+                                ),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])),
+            compound([
+                ("text", s("modded_256")),
+                (
+                    "hover_event",
+                    compound([
+                        ("action", s("show_item")),
+                        ("id", s("minecraft:magenta_concrete")),
+                        (
+                            "components",
+                            compound([
+                                ("minecraft:item_name", s("Wrench")),
+                                ("minecraft:lore", NbtValue::List(expected_lore)),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])
+        );
+
+        // show_item: modded item with !minecraft:item_name and !minecraft:lore drops conflicting removals
+        assert_eq!(
+            roundtrip(compound([
+                ("text", s("modded_rem")),
+                (
+                    "hoverEvent",
+                    compound([
+                        ("action", s("show_item")),
+                        (
+                            "contents",
+                            compound([
+                                ("id", s("create:wrench")),
+                                (
+                                    "components",
+                                    compound([
+                                        ("!minecraft:item_name", compound([])),
+                                        ("!minecraft:lore", compound([])),
+                                    ]),
+                                ),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])),
+            compound([
+                ("text", s("modded_rem")),
+                (
+                    "hover_event",
+                    compound([
+                        ("action", s("show_item")),
+                        ("id", s("minecraft:magenta_concrete")),
+                        (
+                            "components",
+                            compound([
+                                ("minecraft:item_name", s("Wrench")),
+                                ("minecraft:lore", NbtValue::List(vec![s("create:wrench")])),
                             ]),
                         ),
                     ]),

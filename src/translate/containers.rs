@@ -152,6 +152,25 @@ impl ContainerShadowCache {
         }
     }
 
+    fn forget_evicted(&mut self, prev: &CachedSlot) {
+        if prev.raw_767.len() > 1 {
+            self.recent_removed_slots
+                .retain(|existing| existing.raw_767 != prev.raw_767);
+        }
+    }
+
+    fn set_creative_slot_0(&mut self, slot: i16, entry: CachedSlot) -> CachedSlot {
+        if slot < 0 || (slot as usize) >= MAX_CACHED_SLOT_INDEX {
+            return CachedSlot::empty();
+        }
+        let idx = slot as usize;
+        let slots = self.containers.entry(0).or_default();
+        if idx >= slots.len() {
+            slots.resize_with(idx + 1, CachedSlot::empty);
+        }
+        std::mem::replace(&mut slots[idx], entry)
+    }
+
     /// Record that `container_id` is now open, evicting any previously open non-zero container.
     pub fn open_container(&mut self, container_id: i32) {
         self.rejected_containers.remove(&container_id);
@@ -189,8 +208,7 @@ impl ContainerShadowCache {
             self.open_container_id = None;
         }
         self.rejected_containers.remove(&container_id);
-        let prev_carried = std::mem::replace(&mut self.carried_item, CachedSlot::empty());
-        self.remember_evicted(prev_carried);
+        self.carried_item = CachedSlot::empty();
     }
 
     /// Replace all cached slots and the carried cursor item for `container_id`.
@@ -205,24 +223,28 @@ impl ContainerShadowCache {
         }
         let mirror_player = (container_id > 0 && slots.len() >= 36)
             .then(|| slots[slots.len() - 36..].to_vec());
-        if let Some(prev_slots) = self.containers.insert(container_id, slots) {
-            if container_id == 0 {
-                for prev in prev_slots {
-                    self.remember_evicted(prev);
-                }
-            }
+        let _ = self.containers.insert(container_id, slots);
+        if container_id == 0 {
+            self.recent_removed_slots.clear();
         }
         if let Some(player_tail) = mirror_player {
+            let mut superseded = Vec::new();
             let c0 = self.containers.entry(0).or_default();
             if c0.len() < 45 {
                 c0.resize_with(45, CachedSlot::empty);
             }
             for (i, entry) in player_tail.into_iter().enumerate() {
-                c0[9 + i] = entry;
+                let is_diff = c0[9 + i].raw_767 != entry.raw_767;
+                let prev = std::mem::replace(&mut c0[9 + i], entry);
+                if prev.item_777.is_some() && is_diff {
+                    superseded.push(prev);
+                }
+            }
+            for prev in superseded {
+                self.forget_evicted(&prev);
             }
         }
-        let prev_carried = std::mem::replace(&mut self.carried_item, carried);
-        self.remember_evicted(prev_carried);
+        self.carried_item = carried;
     }
 
     /// Update a single cached slot (`-1` = carried cursor, `-2` = player inventory mapped into container `0`).
@@ -233,8 +255,7 @@ impl ContainerShadowCache {
             return;
         }
         if container_id == -1 {
-            let prev = std::mem::replace(&mut self.carried_item, entry);
-            self.remember_evicted(prev);
+            self.carried_item = entry;
             return;
         }
         let (target_container, idx) = if container_id == -2 {
@@ -251,7 +272,7 @@ impl ContainerShadowCache {
         if idx >= MAX_CACHED_SLOT_INDEX {
             return;
         }
-        let (prev, mirrored_c0_idx, mirror_entry) = {
+        let (prev, mirrored_c0_idx, mirror_entry, new_raw_767) = {
             let slots = self.containers.entry(target_container).or_default();
             let old_len = slots.len();
             let c0_idx = if target_container > 0
@@ -264,21 +285,32 @@ impl ContainerShadowCache {
                 None
             };
             let mirror = c0_idx.map(|_| entry.clone());
+            let new_raw = entry.raw_767.clone();
             if idx >= slots.len() {
                 slots.resize_with(idx + 1, CachedSlot::empty);
             }
             let prev = std::mem::replace(&mut slots[idx], entry);
-            (prev, c0_idx, mirror)
+            (prev, c0_idx, mirror, new_raw)
         };
+        let mut prev_c0 = None;
         if let (Some(c0_idx), Some(entry)) = (mirrored_c0_idx, mirror_entry) {
             let c0 = self.containers.entry(0).or_default();
             if c0.len() <= c0_idx {
                 c0.resize_with(c0_idx + 1, CachedSlot::empty);
             }
-            c0[c0_idx] = entry;
+            let old = std::mem::replace(&mut c0[c0_idx], entry);
+            if old.item_777.is_some() && old.raw_767 != new_raw_767 {
+                prev_c0 = Some(old);
+            }
         }
-        if target_container == 0 || mirrored_c0_idx.is_some() {
-            self.remember_evicted(prev);
+        if (target_container == 0 || mirrored_c0_idx.is_some())
+            && prev.item_777.is_some()
+            && prev.raw_767 != new_raw_767
+        {
+            self.forget_evicted(&prev);
+        }
+        if let Some(old) = prev_c0 {
+            self.forget_evicted(&old);
         }
     }
 
@@ -300,8 +332,9 @@ impl ContainerShadowCache {
     }
 
     /// Resolve a `SET_CREATIVE_MODE_SLOT` `DelimitedSlot` against cached `767` slots using strict
-    /// fingerprint matching (never matching `item_id_777` alone) so moved/split modded items keep
-    /// their real server IDs and components while newly spawned vanilla placeholders stay vanilla.
+    /// fingerprint matching (never matching `item_id_777` alone or empty fingerprints) so moved/split
+    /// modded items keep their real server IDs and components while newly spawned vanilla items and
+    /// ambiguous legacy-mapped items use direct fallback translation.
     pub fn resolve_and_apply_creative_slot(
         &mut self,
         slot: i16,
@@ -309,69 +342,107 @@ impl ContainerShadowCache {
     ) -> Vec<u8> {
         let Some(p) = parsed else {
             if slot >= 0 {
-                self.set_slot(0, slot, CachedSlot::empty());
+                let prev = self.set_creative_slot_0(slot, CachedSlot::empty());
+                self.remember_evicted(prev);
             }
             return vec![0];
         };
 
-        let target = (p.item_id_777, p.count);
-        let slot_hint = (slot >= 0).then_some(slot);
-        let matched_entry = self
-            .recent_removed_slots
-            .iter()
-            .find(|entry| {
-                entry.item_777 == Some(target)
-                    && entry.fingerprint.matches_fingerprint(&p.fingerprint)
-            })
-            .cloned()
-            .or_else(|| {
-                self.find_slot(0, slot_hint, |entry| {
-                    entry.item_777 == Some(target)
-                        && entry.fingerprint.matches_fingerprint(&p.fingerprint)
-                })
-                .cloned()
-            })
-            .or_else(|| {
-                self.recent_removed_slots
-                    .iter()
-                    .find(|entry| {
-                        entry.item_777.is_some_and(|(id, _)| id == p.item_id_777)
-                            && entry.raw_767.len() > 1
-                            && entry.fingerprint.matches_fingerprint(&p.fingerprint)
-                    })
-                    .and_then(|entry| entry.with_count(p.count))
-            })
-            .or_else(|| {
-                self.find_slot(0, slot_hint, |entry| {
-                    entry.item_777.is_some_and(|(id, _)| id == p.item_id_777)
-                        && entry.raw_767.len() > 1
-                        && entry.fingerprint.matches_fingerprint(&p.fingerprint)
-                })
-                .and_then(|entry| entry.with_count(p.count))
-            });
-
-        if let Some(updated) = matched_entry {
-            let out = updated.raw_767.clone();
+        // Empty fingerprints cannot distinguish vanilla items from ambiguous legacy-mapped items.
+        if p.fingerprint.is_empty() {
             if slot >= 0 {
-                self.set_slot(0, slot, updated);
-            }
-            return out;
-        }
-
-        if slot >= 0 {
-            if p.fallback_767.len() > 1 {
-                self.set_slot(
-                    0,
-                    slot,
+                let entry = if p.fallback_767.len() > 1 {
                     CachedSlot {
                         raw_767: p.fallback_767.clone(),
                         raw_777: p.raw_777,
                         item_777: Some((p.item_id_777, p.count)),
                         fingerprint: p.fingerprint,
-                    },
-                );
+                    }
+                } else {
+                    CachedSlot::empty()
+                };
+                let prev = self.set_creative_slot_0(slot, entry);
+                if prev.item_777.is_some()
+                    && raw_767_identity(&prev.raw_767) != raw_767_identity(&p.fallback_767)
+                {
+                    self.remember_evicted(prev);
+                }
+            }
+            return p.fallback_767;
+        }
+
+        let target = (p.item_id_777, p.count);
+        let slot_hint = (slot >= 0).then_some(slot);
+        let matched_entry = if let Some(idx) = self.recent_removed_slots.iter().position(|entry| {
+            entry.item_777 == Some(target) && entry.fingerprint.matches_fingerprint(&p.fingerprint)
+        }) {
+            self.recent_removed_slots.remove(idx)
+        } else if let Some(entry) = self
+            .find_slot(0, slot_hint, |entry| {
+                entry.item_777 == Some(target)
+                    && entry.fingerprint.matches_fingerprint(&p.fingerprint)
+            })
+            .cloned()
+        {
+            Some(entry)
+        } else if let Some(idx) = self.recent_removed_slots.iter().position(|entry| {
+            entry.item_777.is_some_and(|(id, _)| id == p.item_id_777)
+                && entry.raw_767.len() > 1
+                && entry.fingerprint.matches_fingerprint(&p.fingerprint)
+        }) {
+            let entry = self.recent_removed_slots[idx].clone();
+            let updated = entry.with_count(p.count);
+            if updated.is_some() {
+                let old_count = entry.item_777.map_or(0, |(_, c)| c);
+                if old_count > p.count {
+                    if let Some(rem) = entry.with_count(old_count - p.count) {
+                        self.recent_removed_slots[idx] = rem;
+                    } else {
+                        self.recent_removed_slots.remove(idx);
+                    }
+                } else {
+                    self.recent_removed_slots.remove(idx);
+                }
+            }
+            updated
+        } else {
+            self.find_slot(0, slot_hint, |entry| {
+                entry.item_777.is_some_and(|(id, _)| id == p.item_id_777)
+                    && entry.raw_767.len() > 1
+                    && entry.fingerprint.matches_fingerprint(&p.fingerprint)
+            })
+            .and_then(|entry| entry.with_count(p.count))
+        };
+
+        if let Some(updated) = matched_entry {
+            let out = updated.raw_767.clone();
+            if slot >= 0 {
+                let prev = self.set_creative_slot_0(slot, updated);
+                if prev.item_777.is_some()
+                    && raw_767_identity(&prev.raw_767) != raw_767_identity(&out)
+                {
+                    self.remember_evicted(prev);
+                }
+            }
+            return out;
+        }
+
+        if slot >= 0 {
+            let entry = if p.fallback_767.len() > 1 {
+                CachedSlot {
+                    raw_767: p.fallback_767.clone(),
+                    raw_777: p.raw_777,
+                    item_777: Some((p.item_id_777, p.count)),
+                    fingerprint: p.fingerprint,
+                }
             } else {
-                self.set_slot(0, slot, CachedSlot::empty());
+                CachedSlot::empty()
+            };
+            let prev = self.set_creative_slot_0(slot, entry);
+            if prev.item_777.is_some()
+                && raw_767_identity(&prev.raw_767) != raw_767_identity(&p.fallback_767)
+            {
+                self.remember_evicted(prev);
             }
         }
         p.fallback_767
@@ -512,6 +583,13 @@ fn slot_has_item_767(slot: Option<&CachedSlot>, item_767: i32) -> bool {
         return false;
     }
     r.varint().ok() == Some(item_767)
+}
+
+fn raw_767_identity(raw_767: &[u8]) -> Option<&[u8]> {
+    let mut r = Reader::new(raw_767);
+    let _count = r.varint().ok()?;
+    let rest = r.rest();
+    (!rest.is_empty()).then_some(rest)
 }
 
 fn rewrite_slot_count(raw_767: &[u8], new_count: i32) -> Option<Vec<u8>> {
@@ -1679,5 +1757,310 @@ mod tests {
             raw_777: vanilla_777.data,
         };
         assert_eq!(cache.resolve_and_apply_creative_slot(25, Some(vanilla_req)), vanilla_raw);
+    }
+
+    #[test]
+    fn server_replacement_does_not_restore_superseded_snapshot_in_creative() {
+        let mut remap = RemapTable::new();
+        remap.record_item(2010, "sophisticatedbackpacks:backpack".to_string());
+        remap.record_data_component_type(85, "sophisticatedcore:storage_uuid".to_string());
+        let magenta_777 = vanilla_item_name_to_777("minecraft:magenta_concrete").unwrap();
+        let magenta_767 = map_vanilla_item_777_to_767(magenta_777).unwrap();
+        let mut reg = BridgeRegistry::new();
+        reg.register_extended_item_mapper(
+            "sophisticatedbackpacks".into(),
+            Arc::new(move |id| {
+                Some(crate::api::MappedItem::new(magenta_777).with_lore(vec![id.to_owned()]))
+            }),
+        );
+
+        let make_backpack = |uuid: u128| {
+            let mut w = Writer::new();
+            w.varint(1);
+            w.varint(2010);
+            w.varint(1);
+            w.varint(0);
+            w.varint(85);
+            w.uuid(uuid);
+            w.data
+        };
+        let make_set_slot = |slot: i16, raw: &[u8]| {
+            let mut w = Writer::new();
+            w.i8(0);
+            w.varint(1);
+            w.i16(slot);
+            w.bytes(raw);
+            w.data
+        };
+        let make_plain_magenta = || {
+            let mut w = Writer::new();
+            w.varint(1);
+            w.varint(magenta_767);
+            w.varint(0);
+            w.varint(0);
+            w.data
+        };
+
+        let bp_a = make_backpack(0xAAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA);
+        let bp_b = make_backpack(0xBBBB_BBBB_BBBB_BBBB_BBBB_BBBB_BBBB_BBBB);
+
+        let mut cache = ContainerShadowCache::new();
+        translate_container_set_slot_767_to_777(&make_set_slot(36, &bp_a), &mut cache, &remap, &reg).unwrap();
+        // Authoritative S2C replacement A -> B must NOT leave A in recent_removed_slots.
+        translate_container_set_slot_767_to_777(&make_set_slot(36, &bp_b), &mut cache, &remap, &reg).unwrap();
+        assert!(cache.recent_removed_slots.is_empty());
+
+        let req_b = item::ParsedDelimitedSlot777 {
+            count: 1,
+            item_id_777: magenta_777,
+            fingerprint: cache.containers[&0][36].fingerprint.clone(),
+            fallback_767: make_plain_magenta(),
+            raw_777: cache.containers[&0][36].raw_777.clone(),
+        };
+        assert_eq!(cache.resolve_and_apply_creative_slot(36, Some(req_b)), bp_b);
+
+        // Even with synthetic identical fingerprints, S2C replacement A -> B must invalidate A.
+        let mut synthetic_cache = ContainerShadowCache::new();
+        let fp = cache.containers[&0][36].fingerprint.clone();
+        let dummy_777 = cache.containers[&0][36].raw_777.clone();
+        let entry_a = CachedSlot {
+            raw_767: bp_a.clone(),
+            raw_777: dummy_777.clone(),
+            item_777: Some((magenta_777, 1)),
+            fingerprint: fp.clone(),
+        };
+        let entry_b = CachedSlot {
+            raw_767: bp_b.clone(),
+            raw_777: dummy_777.clone(),
+            item_777: Some((magenta_777, 1)),
+            fingerprint: fp.clone(),
+        };
+        synthetic_cache.set_slot(0, 36, entry_a);
+        synthetic_cache.set_slot(0, 36, entry_b);
+        let req_syn_b = item::ParsedDelimitedSlot777 {
+            count: 1,
+            item_id_777: magenta_777,
+            fingerprint: fp,
+            fallback_767: make_plain_magenta(),
+            raw_777: dummy_777,
+        };
+        assert_eq!(
+            synthetic_cache.resolve_and_apply_creative_slot(36, Some(req_syn_b)),
+            bp_b
+        );
+    }
+
+    #[test]
+    fn creative_swap_of_two_backpacks_with_different_storage_uuids_preserves_both() {
+        let mut remap = RemapTable::new();
+        remap.record_item(2010, "sophisticatedbackpacks:backpack".to_string());
+        remap.record_data_component_type(85, "sophisticatedcore:storage_uuid".to_string());
+        let magenta_777 = vanilla_item_name_to_777("minecraft:magenta_concrete").unwrap();
+        let magenta_767 = map_vanilla_item_777_to_767(magenta_777).unwrap();
+        let mut reg = BridgeRegistry::new();
+        reg.register_extended_item_mapper(
+            "sophisticatedbackpacks".into(),
+            Arc::new(move |id| {
+                Some(crate::api::MappedItem::new(magenta_777).with_lore(vec![id.to_owned()]))
+            }),
+        );
+
+        let make_backpack = |uuid: u128| {
+            let mut w = Writer::new();
+            w.varint(1);
+            w.varint(2010);
+            w.varint(1);
+            w.varint(0);
+            w.varint(85);
+            w.uuid(uuid);
+            w.data
+        };
+        let make_set_slot = |slot: i16, raw: &[u8]| {
+            let mut w = Writer::new();
+            w.i8(0);
+            w.varint(1);
+            w.i16(slot);
+            w.bytes(raw);
+            w.data
+        };
+        let make_plain_magenta = || {
+            let mut w = Writer::new();
+            w.varint(1);
+            w.varint(magenta_767);
+            w.varint(0);
+            w.varint(0);
+            w.data
+        };
+
+        let bp_a = make_backpack(0x1111_1111_1111_1111_1111_1111_1111_1111);
+        let bp_b = make_backpack(0x2222_2222_2222_2222_2222_2222_2222_2222);
+
+        let mut cache = ContainerShadowCache::new();
+        translate_container_set_slot_767_to_777(&make_set_slot(10, &bp_a), &mut cache, &remap, &reg).unwrap();
+        translate_container_set_slot_767_to_777(&make_set_slot(36, &bp_b), &mut cache, &remap, &reg).unwrap();
+
+        let fp_a = cache.containers[&0][10].fingerprint.clone();
+        let fp_b = cache.containers[&0][36].fingerprint.clone();
+        assert_ne!(fp_a, fp_b);
+
+        let req_b = item::ParsedDelimitedSlot777 {
+            count: 1,
+            item_id_777: magenta_777,
+            fingerprint: fp_b.clone(),
+            fallback_767: make_plain_magenta(),
+            raw_777: cache.containers[&0][36].raw_777.clone(),
+        };
+        let req_a = item::ParsedDelimitedSlot777 {
+            count: 1,
+            item_id_777: magenta_777,
+            fingerprint: fp_a.clone(),
+            fallback_767: make_plain_magenta(),
+            raw_777: cache.containers[&0][10].raw_777.clone(),
+        };
+
+        // Direct non-empty Creative swap: 10 := B, then 36 := A.
+        assert_eq!(cache.resolve_and_apply_creative_slot(10, Some(req_b)), bp_b);
+        assert_eq!(cache.resolve_and_apply_creative_slot(36, Some(req_a)), bp_a);
+        assert_eq!(cache.containers[&0][10].raw_767, bp_b);
+        assert_eq!(cache.containers[&0][36].raw_767, bp_a);
+
+        // Also verify Survival CONTAINER_CLICK swap of A and B preserves both distinct UUIDs.
+        let hashes_of = |fp: &item_hash::ComponentFingerprint| -> Vec<(i32, i32)> {
+            fp.added.iter().filter_map(|&(id, h)| h.map(|hash| (id, hash))).collect()
+        };
+        let mut click = Writer::new();
+        click.varint(0);
+        click.varint(1);
+        click.i16(10);
+        click.i8(0);
+        click.varint(2); // SWAP
+        click.varint(2);
+        click.i16(10);
+        write_hashed_slot(&mut click, Some((magenta_777, 1)), &hashes_of(&fp_a), &[]);
+        click.i16(36);
+        write_hashed_slot(&mut click, Some((magenta_777, 1)), &hashes_of(&fp_b), &[]);
+        write_hashed_slot(&mut click, None, &[], &[]);
+        let _ = translate_container_click_777_to_767(&click.data, &mut cache, &remap).unwrap();
+        assert_eq!(cache.containers[&0][10].raw_767, bp_a);
+        assert_eq!(cache.containers[&0][36].raw_767, bp_b);
+    }
+
+    #[test]
+    fn legacy_item_mapper_empty_fingerprint_does_not_hijack_vanilla_creative_slot() {
+        let mut remap = RemapTable::new();
+        remap.record_item(2001, "modx:relic".to_string());
+        let stone_777 = vanilla_item_name_to_777("minecraft:stone").unwrap();
+        let stone_767 = map_vanilla_item_777_to_767(stone_777).unwrap();
+        let mut reg = BridgeRegistry::new();
+        reg.register_item_mapper("modx".into(), Arc::new(move |_| Some(stone_777)));
+
+        let mut cache = ContainerShadowCache::new();
+        let mut modded_slot = Writer::new();
+        modded_slot.i8(0);
+        modded_slot.varint(1);
+        modded_slot.i16(36);
+        modded_slot.varint(1);
+        modded_slot.varint(2001);
+        modded_slot.varint(0);
+        modded_slot.varint(0);
+        translate_container_set_slot_767_to_777(&modded_slot.data, &mut cache, &remap, &reg)
+            .unwrap();
+        assert!(cache.containers[&0][36].fingerprint.is_empty());
+
+        let make_stone = |count: i32, id: i32| {
+            let mut w = Writer::new();
+            w.varint(count);
+            w.varint(id);
+            w.varint(0);
+            w.varint(0);
+            w.data
+        };
+        // Exact-count match must stay vanilla stone (not modded item 2001).
+        let req_1 = item::ParsedDelimitedSlot777 {
+            count: 1,
+            item_id_777: stone_777,
+            fingerprint: CachedSlot::empty().fingerprint,
+            fallback_767: make_stone(1, stone_767),
+            raw_777: make_stone(1, stone_777),
+        };
+        assert_eq!(
+            cache.resolve_and_apply_creative_slot(37, Some(req_1)),
+            make_stone(1, stone_767)
+        );
+        // Count-rewrite match must also stay vanilla stone.
+        let req_4 = item::ParsedDelimitedSlot777 {
+            count: 4,
+            item_id_777: stone_777,
+            fingerprint: CachedSlot::empty().fingerprint,
+            fallback_767: make_stone(4, stone_767),
+            raw_777: make_stone(4, stone_777),
+        };
+        assert_eq!(
+            cache.resolve_and_apply_creative_slot(38, Some(req_4)),
+            make_stone(4, stone_767)
+        );
+    }
+
+    #[test]
+    fn creative_slot_mismatched_unhashed_recipes_uses_requested_fallback() {
+        let remap = RemapTable::new();
+        let reg = BridgeRegistry::new();
+        let book_777 = vanilla_item_name_to_777("minecraft:knowledge_book").unwrap();
+        let book_767 = map_vanilla_item_777_to_767(book_777).unwrap();
+
+        let make_recipes_bytes = |recipe: &str| {
+            let mut w = Writer::new();
+            write_nbt_value(&mut w, &NbtValue::List(vec![NbtValue::String(recipe.to_owned())]));
+            w.data
+        };
+        let make_book_767 = |recipe: &str| {
+            let mut w = Writer::new();
+            w.varint(1);
+            w.varint(book_767);
+            w.varint(1);
+            w.varint(0);
+            w.varint(43); // 767 recipes
+            w.bytes(&make_recipes_bytes(recipe));
+            w.data
+        };
+        let make_book_delim_777 = |recipe: &str| {
+            let payload = make_recipes_bytes(recipe);
+            let mut w = Writer::new();
+            w.varint(1);
+            w.varint(book_777);
+            w.varint(1);
+            w.varint(0);
+            w.varint(item::id_777::RECIPES);
+            w.varint(payload.len() as i32);
+            w.bytes(&payload);
+            w.data
+        };
+
+        let mut cache = ContainerShadowCache::new();
+        let mut set_slot = Writer::new();
+        set_slot.i8(0);
+        set_slot.varint(1);
+        set_slot.i16(36);
+        set_slot.bytes(&make_book_767("minecraft:torch"));
+        translate_container_set_slot_767_to_777(&set_slot.data, &mut cache, &remap, &reg).unwrap();
+
+        let torch_raw = make_book_767("minecraft:torch");
+        let lever_raw = make_book_767("minecraft:lever");
+
+        let lever_req = item::parse_delimited_slot_777_to_767(
+            &mut Reader::new(&make_book_delim_777("minecraft:lever")),
+            &remap,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(cache.resolve_and_apply_creative_slot(37, lever_req), lever_raw);
+
+        let torch_req = item::parse_delimited_slot_777_to_767(
+            &mut Reader::new(&make_book_delim_777("minecraft:torch")),
+            &remap,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(cache.resolve_and_apply_creative_slot(38, torch_req), torch_raw);
     }
 }
