@@ -697,6 +697,46 @@ fn upsert_component(added: &mut Vec<(i32, Vec<u8>)>, id_777: i32, bytes: Vec<u8>
     }
 }
 
+fn merge_nbt_compounds(dst: &mut BTreeMap<String, NbtValue>, src: BTreeMap<String, NbtValue>) {
+    for (k, v) in src {
+        match (dst.get_mut(&k), v) {
+            (Some(NbtValue::Compound(dst_child)), NbtValue::Compound(src_child)) => {
+                merge_nbt_compounds(dst_child, src_child);
+            }
+            (_, val) => {
+                dst.insert(k, val);
+            }
+        }
+    }
+}
+
+fn merge_or_upsert_component_777(
+    added: &mut Vec<(i32, Vec<u8>)>,
+    id_777: i32,
+    bytes: Vec<u8>,
+) {
+    if id_777 == id_777::CUSTOM_DATA {
+        if let Some((_, existing)) = added.iter_mut().find(|(k, _)| *k == id_777::CUSTOM_DATA) {
+            let mut er = Reader::new(existing);
+            let mut nr = Reader::new(&bytes);
+            if let (Ok(NbtValue::Compound(mut dst)), Ok(NbtValue::Compound(src))) =
+                (read_nbt_value(&mut er), read_nbt_value(&mut nr))
+            {
+                if er.remaining() == 0 && nr.remaining() == 0 {
+                    merge_nbt_compounds(&mut dst, src);
+                    let mut w = Writer::new();
+                    write_nbt_value(&mut w, &NbtValue::Compound(dst));
+                    *existing = w.data;
+                    return;
+                }
+            }
+            *existing = bytes;
+            return;
+        }
+    }
+    upsert_component(added, id_777, bytes);
+}
+
 fn push_hidden_unique(hidden: &mut Vec<i32>, id_777: i32) {
     if !hidden.contains(&id_777) {
         hidden.push(id_777);
@@ -965,6 +1005,7 @@ fn translate_patch_767_to_777(
             }
         }
     }
+    removed_out.retain(|id| !added_out.iter().any(|(k, _)| k == id));
 
     Ok((added_out, removed_out, synced, stripped_modded))
 }
@@ -1434,7 +1475,7 @@ fn translate_added_component_767_to_777(
                 let _ = r.bytes(decoded.consumed)?;
                 *stripped_modded = true;
                 for (id_777, bytes) in decoded.translated {
-                    upsert_component(added_out, id_777, bytes);
+                    merge_or_upsert_component_777(added_out, id_777, bytes);
                 }
                 return Ok(true);
             }
@@ -1462,7 +1503,7 @@ fn translate_added_component_767_to_777(
         // 0: custom_data (NBT pass-through)
         0 => {
             let raw = read_nbt_raw(r)?;
-            upsert_component(added_out, id_777::CUSTOM_DATA, raw.to_vec());
+            merge_or_upsert_component_777(added_out, id_777::CUSTOM_DATA, raw.to_vec());
         }
         // 1: max_stack_size, 2: max_damage, 3: damage, 8: rarity, 16: repair_cost,
         // 26: map_id, 28: map_post_processing, 41: ominous_bottle_amplifier, 50: base_color
@@ -4245,4 +4286,143 @@ mod tests {
         }
     }
 
+    #[test]
+    fn custom_data_merges_vanilla_and_modded_component_decoders_recursively() {
+        use crate::api::DecodedComponent;
+
+        let mut remap = RemapTable::new();
+        remap.record_item(2010, "sophisticatedbackpacks:backpack".to_string());
+        remap.record_data_component_type(0, "minecraft:custom_data".to_string());
+        remap.record_data_component_type(80, "sophisticatedcore:main_color".to_string());
+        remap.record_data_component_type(81, "sophisticatedcore:accent_color".to_string());
+
+        let mut reg = BridgeRegistry::new();
+        reg.register_data_component_decoder(
+            "sophisticatedcore".to_owned(),
+            Arc::new(|name, bytes| {
+                let key = match name {
+                    "sophisticatedcore:main_color" => "main_color",
+                    "sophisticatedcore:accent_color" => "accent_color",
+                    _ => return None,
+                };
+                if bytes.len() < 4 {
+                    return None;
+                }
+                let val = i32::from_be_bytes(bytes[..4].try_into().unwrap());
+                let mut inner = BTreeMap::new();
+                inner.insert(key.to_owned(), NbtValue::Int(val));
+                let mut root = BTreeMap::new();
+                root.insert("__sophisticatedcore".to_owned(), NbtValue::Compound(inner));
+                let mut nw = Writer::new();
+                write_nbt_value(&mut nw, &NbtValue::Compound(root));
+                Some(DecodedComponent::translate(4, id_777::CUSTOM_DATA, nw.data))
+            }),
+        );
+
+        let encode_vanilla_cd = |w: &mut Writer, key: &str, val: &str| {
+            let mut m = BTreeMap::new();
+            m.insert(key.to_owned(), NbtValue::String(val.to_owned()));
+            w.varint(0); // vanilla custom_data
+            write_nbt_value(w, &NbtValue::Compound(m));
+        };
+
+        let parse_custom_data = |encoded: &[u8]| -> (BTreeMap<String, NbtValue>, Vec<i32>) {
+            let mut r = Reader::new(encoded);
+            assert_eq!(r.varint().unwrap(), 1); // count
+            let _ = r.varint().unwrap(); // item_id
+            let added = r.varint().unwrap();
+            let removed = r.varint().unwrap();
+            assert_eq!(added, 1);
+            assert_eq!(r.varint().unwrap(), id_777::CUSTOM_DATA);
+            let cd = match read_nbt_value(&mut r).unwrap() {
+                NbtValue::Compound(m) => m,
+                other => panic!("expected CompoundTag, got {other:?}"),
+            };
+            let mut rem_ids = Vec::new();
+            for _ in 0..removed {
+                rem_ids.push(r.varint().unwrap());
+            }
+            assert_eq!(r.remaining(), 0);
+            (cd, rem_ids)
+        };
+
+        // 1. Vanilla custom_data BEFORE two modded decoders + bridge signature.
+        let mut slot1 = Writer::new();
+        slot1.varint(1);
+        slot1.varint(2010);
+        slot1.varint(3);
+        slot1.varint(0);
+        encode_vanilla_cd(&mut slot1, "owner", "alex");
+        slot1.varint(80);
+        slot1.i32(0x112233);
+        slot1.varint(81);
+        slot1.i32(0x445566);
+
+        let mut out1 = Writer::new();
+        let meta1 =
+            translate_slot_767_to_777_with_meta(&mut Reader::new(&slot1.data), &mut out1, &remap, &reg)
+                .unwrap();
+        assert!(meta1.synced);
+        let (cd1, rem1) = parse_custom_data(&out1.data);
+        assert!(rem1.is_empty());
+        assert_eq!(cd1.get("owner"), Some(&NbtValue::String("alex".to_owned())));
+        assert!(cd1.contains_key(BRIDGE_SIG_NBT_KEY));
+        match cd1.get("__sophisticatedcore") {
+            Some(NbtValue::Compound(sc)) => {
+                assert_eq!(sc.get("main_color"), Some(&NbtValue::Int(0x112233)));
+                assert_eq!(sc.get("accent_color"), Some(&NbtValue::Int(0x445566)));
+            }
+            other => panic!("expected merged __sophisticatedcore compound, got {other:?}"),
+        }
+
+        // 2. Modded decoder BEFORE vanilla custom_data + vanilla custom_data also in removed list.
+        let mut slot2 = Writer::new();
+        slot2.varint(1);
+        slot2.varint(2010);
+        slot2.varint(2);
+        slot2.varint(1);
+        slot2.varint(80);
+        slot2.i32(0xABCDEF);
+        encode_vanilla_cd(&mut slot2, "note", "keep");
+        slot2.varint(0); // removed vanilla custom_data
+
+        let mut out2 = Writer::new();
+        let meta2 =
+            translate_slot_767_to_777_with_meta(&mut Reader::new(&slot2.data), &mut out2, &remap, &reg)
+                .unwrap();
+        assert!(meta2.synced);
+        let (cd2, rem2) = parse_custom_data(&out2.data);
+        assert!(!rem2.contains(&id_777::CUSTOM_DATA));
+        assert_eq!(cd2.get("note"), Some(&NbtValue::String("keep".to_owned())));
+        match cd2.get("__sophisticatedcore") {
+            Some(NbtValue::Compound(sc)) => {
+                assert_eq!(sc.get("main_color"), Some(&NbtValue::Int(0xABCDEF)));
+            }
+            other => panic!("expected __sophisticatedcore compound, got {other:?}"),
+        }
+
+        // 3. Modded decoder emitting CUSTOM_DATA when vanilla custom_data is in removed list only.
+        let mut slot3 = Writer::new();
+        slot3.varint(1);
+        slot3.varint(2010);
+        slot3.varint(1);
+        slot3.varint(1);
+        slot3.varint(80);
+        slot3.i32(0x010203);
+        slot3.varint(0); // removed vanilla custom_data
+
+        let mut out3 = Writer::new();
+        let meta3 =
+            translate_slot_767_to_777_with_meta(&mut Reader::new(&slot3.data), &mut out3, &remap, &reg)
+                .unwrap();
+        assert!(meta3.synced);
+        let (cd3, rem3) = parse_custom_data(&out3.data);
+        assert!(rem3.is_empty());
+        match cd3.get("__sophisticatedcore") {
+            Some(NbtValue::Compound(sc)) => {
+                assert_eq!(sc.get("main_color"), Some(&NbtValue::Int(0x010203)));
+            }
+            other => panic!("expected __sophisticatedcore compound, got {other:?}"),
+        }
+    }
 }
