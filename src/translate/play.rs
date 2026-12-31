@@ -326,10 +326,11 @@ pub fn translate_c2s(
             ..TranslationActions::default()
         }),
         c2s_777::CONTAINER_CLICK => {
+            let c2s_remap = ctx.c2s_play_remap.as_ref().unwrap_or(&ctx.remap);
             let out = containers::translate_container_click_777_to_767(
                 payload,
-                &ctx.containers,
-                ctx.c2s_remap(),
+                &mut ctx.containers,
+                c2s_remap,
             )?;
             Ok(TranslationActions::forward_one(
                 c2s_767::CONTAINER_CLICK,
@@ -558,9 +559,11 @@ pub fn translate_c2s(
             }
         }
         gameplay::ids_777::serverbound::SET_CREATIVE_MODE_SLOT => {
+            let c2s_remap = ctx.c2s_play_remap.as_ref().unwrap_or(&ctx.remap);
             let out = gameplay::translate_set_creative_mode_slot_777_to_767(
                 payload,
-                ctx.c2s_remap(),
+                &mut ctx.containers,
+                c2s_remap,
                 registry,
             )?;
             Ok(TranslationActions::forward_one(

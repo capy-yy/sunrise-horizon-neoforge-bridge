@@ -256,6 +256,26 @@ impl ComponentFingerprint {
             }
         })
     }
+
+    /// Return `true` when `other` has the exact same persistent added/removed component set and
+    /// compatible CRC32C hashes (order-independent). Used for Creative mode `DelimitedSlot` matching.
+    pub fn matches_fingerprint(&self, other: &ComponentFingerprint) -> bool {
+        if self.added.len() != other.added.len() || self.removed.len() != other.removed.len() {
+            return false;
+        }
+        if !self.removed.iter().all(|id| other.removed.contains(id)) {
+            return false;
+        }
+        self.added.iter().all(|(id, expected_hash)| {
+            let Some((_, actual_hash)) = other.added.iter().find(|(k, _)| k == id) else {
+                return false;
+            };
+            match (expected_hash, actual_hash) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+        })
+    }
 }
 
 const RARITY: [&str; 4] = ["common", "uncommon", "rare", "epic"];

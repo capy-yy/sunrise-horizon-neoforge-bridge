@@ -160,6 +160,8 @@ const HIDE_ADDITIONAL_TOOLTIP_777_IDS: &[i32] = &[
 pub struct TranslatedSlot {
     /// Exact bytes read from the 767 stream if `synced`, or `[0]` (empty slot) if unaligned.
     pub raw_767: Vec<u8>,
+    /// Exact bytes written to the 777/779 stream for defense-in-depth cache preservation.
+    pub raw_777: Vec<u8>,
     /// `(item_id_777, count)` for non-empty items, or `None` for empty/air slots.
     pub item_777: Option<(i32, i32)>,
     /// `true` if the reader remained aligned at the next slot boundary.
@@ -265,12 +267,14 @@ pub fn translate_slot_767_to_777_with_meta(
     registry: &BridgeRegistry,
 ) -> WireResult<TranslatedSlot> {
     let start_rest = r.rest();
+    let out_start = w.data.len();
     let count = r.varint()?;
     if count <= 0 {
         w.varint(0);
         let consumed = start_rest.len() - r.remaining();
         return Ok(TranslatedSlot {
             raw_767: start_rest[..consumed].to_vec(),
+            raw_777: w.data[out_start..].to_vec(),
             item_777: None,
             synced: true,
             fingerprint: item_hash::ComponentFingerprint::empty(),
@@ -298,6 +302,7 @@ pub fn translate_slot_767_to_777_with_meta(
 
     Ok(TranslatedSlot {
         raw_767,
+        raw_777: w.data[out_start..].to_vec(),
         item_777: Some((outcome.item_id_777, count)),
         synced,
         fingerprint,
@@ -386,27 +391,38 @@ pub fn read_hashed_slot_777(r: &mut Reader<'_>) -> WireResult<Option<HashedSlot7
     }))
 }
 
-/// Translate a Sunrise `777` or Horizon `779` `DelimitedSlot` (`ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC`,
-/// used by `SET_CREATIVE_MODE_SLOT`) back to a MC `1.21.1` (`767`) optional slot.
+/// Parsed Sunrise `777` / Horizon `779` `DelimitedSlot` used by `SET_CREATIVE_MODE_SLOT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDelimitedSlot777 {
+    pub count: i32,
+    pub item_id_777: i32,
+    pub fingerprint: item_hash::ComponentFingerprint,
+    /// Fallback `767` wire slot bytes produced by direct `777 -> 767` translation.
+    pub fallback_767: Vec<u8>,
+    /// Exact `777` non-delimited `Slot` wire bytes for caching if this is a freshly spawned item.
+    pub raw_777: Vec<u8>,
+}
+
+/// Parse a Sunrise `777` or Horizon `779` `DelimitedSlot` (`ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC`)
+/// into its identity, persistent component fingerprint, non-delimited `777` bytes, and direct `767` fallback.
 ///
-/// Unknown components are safely skipped via their length prefix; unmappable items emit an empty slot (`0`).
-#[allow(dead_code)]
-pub fn translate_delimited_slot_777_to_767(
+/// Returns `Ok(None)` for empty slots (`count <= 0`).
+pub fn parse_delimited_slot_777_to_767(
     r: &mut Reader<'_>,
-    w: &mut Writer,
     remap: &RemapTable,
     _registry: &BridgeRegistry,
-) -> WireResult<()> {
+) -> WireResult<Option<ParsedDelimitedSlot777>> {
     let count = r.varint()?;
     if count <= 0 {
-        w.varint(0);
-        return Ok(());
+        return Ok(None);
     }
     let item_id_777 = r.varint()?;
     let positive = r.count(65536)?;
     let negative = r.count(65536)?;
 
+    let mut all_added_777: Vec<(i32, Vec<u8>)> = Vec::with_capacity(positive.min(64));
     let mut raw_added: Vec<(i32, &[u8])> = Vec::with_capacity(positive.min(64));
+    let mut removed_777: Vec<i32> = Vec::with_capacity(negative.min(64));
     let mut hidden_777: HashSet<i32> = HashSet::new();
     let mut hide_tooltip = false;
 
@@ -417,6 +433,7 @@ pub fn translate_delimited_slot_777_to_767(
         let Some(kind_777) = wire_component_id_down(kind_wire, remap.target) else {
             continue;
         };
+        upsert_component(&mut all_added_777, kind_777, data.to_vec());
         if kind_777 == id_777::TOOLTIP_DISPLAY {
             if let Ok((hide, hidden)) = parse_tooltip_display_777(data, remap.target) {
                 hide_tooltip = hide;
@@ -427,32 +444,66 @@ pub fn translate_delimited_slot_777_to_767(
         }
     }
     for _ in 0..negative {
-        let _ = r.varint()?;
-    }
-
-    let Some(item_767) = remap.remap_item_777_to_767(item_id_777) else {
-        w.varint(0);
-        return Ok(());
-    };
-    if item_767 <= 0 {
-        w.varint(0);
-        return Ok(());
-    }
-
-    let mut out_added: Vec<(i32, Vec<u8>)> = Vec::new();
-    for (kind_777, data) in raw_added {
-        let show = !hidden_777.contains(&kind_777);
-        if let Some((id_767, bytes)) = translate_component_777_to_767(kind_777, data, show) {
-            upsert_component(&mut out_added, id_767, bytes);
+        let kind_wire = r.varint()?;
+        if let Some(kind_777) = wire_component_id_down(kind_wire, remap.target) {
+            if !removed_777.contains(&kind_777) {
+                removed_777.push(kind_777);
+            }
         }
     }
-    if hide_tooltip {
-        upsert_component(&mut out_added, 15, Vec::new());
-    }
 
-    w.varint(count);
-    w.varint(item_767);
-    write_patch_raw(w, &out_added, &[]);
+    let fingerprint = item_hash::fingerprint_777_patch(&all_added_777, &removed_777, remap);
+    let mut w777 = Writer::with_capacity(16 + all_added_777.len() * 8);
+    w777.varint(count);
+    w777.varint(item_id_777);
+    write_patch_for_target(&mut w777, &all_added_777, &removed_777, remap.target);
+
+    let fallback_767 = match remap.remap_item_777_to_767(item_id_777) {
+        Some(item_767) if item_767 > 0 => {
+            let mut out_added: Vec<(i32, Vec<u8>)> = Vec::new();
+            for (kind_777, data) in raw_added {
+                let show = !hidden_777.contains(&kind_777);
+                if let Some((id_767, bytes)) = translate_component_777_to_767(kind_777, data, show)
+                {
+                    upsert_component(&mut out_added, id_767, bytes);
+                }
+            }
+            if hide_tooltip {
+                upsert_component(&mut out_added, 15, Vec::new());
+            }
+            let mut w767 = Writer::with_capacity(16 + out_added.len() * 8);
+            w767.varint(count);
+            w767.varint(item_767);
+            write_patch_raw(&mut w767, &out_added, &[]);
+            w767.data
+        }
+        _ => vec![0],
+    };
+
+    Ok(Some(ParsedDelimitedSlot777 {
+        count,
+        item_id_777,
+        fingerprint,
+        fallback_767,
+        raw_777: w777.data,
+    }))
+}
+
+/// Translate a Sunrise `777` or Horizon `779` `DelimitedSlot` (`ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC`,
+/// used by `SET_CREATIVE_MODE_SLOT`) back to a MC `1.21.1` (`767`) optional slot.
+///
+/// Unknown components are safely skipped via their length prefix; unmappable items emit an empty slot (`0`).
+#[allow(dead_code)]
+pub fn translate_delimited_slot_777_to_767(
+    r: &mut Reader<'_>,
+    w: &mut Writer,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+) -> WireResult<()> {
+    match parse_delimited_slot_777_to_767(r, remap, registry)? {
+        Some(parsed) => w.bytes(&parsed.fallback_767),
+        None => w.varint(0),
+    }
     Ok(())
 }
 
@@ -605,7 +656,7 @@ fn equippable_slot_wire_id(slot: EquippableSlot) -> i32 {
     }
 }
 
-fn humanize_resource_id(res_id: &str) -> String {
+pub(crate) fn humanize_resource_id(res_id: &str) -> String {
     let path = res_id.split_once(':').map_or(res_id, |(_, p)| p);
     let path = path.rsplit_once('/').map_or(path, |(_, leaf)| leaf);
     path.split('_')
@@ -829,72 +880,157 @@ fn translate_patch_767_to_777(
     Ok((added_out, removed_out, synced))
 }
 
+fn skip_i32_len(r: &mut Reader<'_>, max: usize) -> Option<usize> {
+    let n = r.i32().ok()?;
+    if n < 0 {
+        return None;
+    }
+    let n = n as usize;
+    if n > max || n > r.remaining() {
+        return None;
+    }
+    Some(n)
+}
+
+fn skip_optional_item_stack_767(
+    r: &mut Reader<'_>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+    depth: usize,
+) -> Option<()> {
+    let count = r.varint().ok()?;
+    if count <= 0 {
+        return Some(());
+    }
+    if depth + 1 >= MAX_SLOT_DEPTH {
+        return None;
+    }
+    let _item_id = r.varint().ok()?;
+    let (_, _, synced) = translate_patch_767_to_777(r, remap, registry, depth + 1).ok()?;
+    synced.then_some(())
+}
+
+fn skip_item_container_contents_767(
+    r: &mut Reader<'_>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+    depth: usize,
+) -> Option<()> {
+    let n = r.count(256).ok()?;
+    for _ in 0..n {
+        skip_optional_item_stack_767(r, remap, registry, depth)?;
+    }
+    Some(())
+}
+
+fn skip_optional_fluid_stack_767(
+    r: &mut Reader<'_>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+    depth: usize,
+) -> Option<()> {
+    let amount = r.varint().ok()?;
+    if amount <= 0 {
+        return Some(());
+    }
+    if depth + 1 >= MAX_SLOT_DEPTH {
+        return None;
+    }
+    let _fluid_id = r.varint().ok()?;
+    let (_, _, synced) = translate_patch_767_to_777(r, remap, registry, depth + 1).ok()?;
+    synced.then_some(())
+}
+
+fn skip_clipboard_pages_767(
+    r: &mut Reader<'_>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+    depth: usize,
+) -> Option<()> {
+    let pages = r.count(4096).ok()?;
+    for _ in 0..pages {
+        let entries = r.count(4096).ok()?;
+        for _ in 0..entries {
+            let _checked = r.bool().ok()?;
+            let _text = read_nbt_raw(r).ok()?;
+            skip_optional_item_stack_767(r, remap, registry, depth)?;
+            let _item_amount = r.i32().ok()?;
+        }
+    }
+    Some(())
+}
+
+fn skip_package_order_767(
+    r: &mut Reader<'_>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+    depth: usize,
+) -> Option<()> {
+    let n = r.count(4096).ok()?;
+    for _ in 0..n {
+        skip_optional_item_stack_767(r, remap, registry, depth)?;
+        let _big_count = r.varint().ok()?;
+    }
+    Some(())
+}
+
+fn skip_package_order_with_crafts_767(
+    r: &mut Reader<'_>,
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+    depth: usize,
+) -> Option<()> {
+    skip_package_order_767(r, remap, registry, depth)?;
+    let crafts = r.count(4096).ok()?;
+    for _ in 0..crafts {
+        skip_package_order_767(r, remap, registry, depth)?;
+        let _craft_count = r.varint().ok()?;
+    }
+    Some(())
+}
+
 /// Built-in wire skippers for common modded `1.21.1` data components with standard vanilla
-/// `StreamCodec` payloads, so they are cleanly stripped without truncating subsequent item slots.
+/// `StreamCodec` or `javap`-verified mod codec payloads, so they are cleanly stripped without
+/// truncating subsequent item slots.
 ///
 /// Addon decoders registered via [`BridgeRegistry::decode_data_component`] always take precedence.
-fn skip_builtin_modded_data_component(name: &str, rest: &[u8]) -> Option<usize> {
+fn skip_builtin_modded_data_component(
+    name: &str,
+    rest: &[u8],
+    remap: &RemapTable,
+    registry: &BridgeRegistry,
+    depth: usize,
+) -> Option<usize> {
     let mut sub = Reader::new(rest);
     match name {
-        // Create 6.0.x (`AllDataComponents`): `ByteBufCodecs.VAR_INT` / `idMapper(BLOCK_STATE_REGISTRY)`
-        "create:banktank_air" | "create:shaper_block_used" => {
+        // VarInt / idMapper / Catnip `ofEnum` / NeoForge `enumCodec`
+        "create:banktank_air"
+        | "create:shaper_block_used"
+        | "create:placement_pattern"
+        | "create:shaper_brush"
+        | "create:shaper_placement_options"
+        | "create:shaper_tool"
+        | "create:attribute_filter_whitelist_mode"
+        | "create:schematic_rotation"
+        | "create:schematic_mirror"
+        | "create:potion_fluid_bottle_type"
+        | "create:clipboard_type"
+        | "sophisticatedcore:sort_by"
+        | "sophisticatedcore:feed_at_hunger_level"
+        | "sophisticatedcore:direction"
+        | "sophisticatedcore:void_type"
+        | "sophisticatedcore:automation_direction"
+        | "sophisticatedcore:repeat_mode"
+        | "sophisticatedcore:entity_match"
+        | "sophisticatedbackpacks:inventory_order"
+        | "sophisticatedbackpacks:tool_swap_mode" => {
             let _ = sub.varint().ok()?;
         }
-        // Create 6.0.x: `ByteBufCodecs.INT` (4-byte big-endian i32)
+        // `ByteBufCodecs.INT` (4-byte big-endian i32)
         "create:schematic_hash"
         | "create:chromatic_compound_collecting_light"
-        | "create:clipboard_previously_opened_page" => {
-            let _ = sub.i32().ok()?;
-        }
-        // Create 6.0.x: `ByteBufCodecs.BOOL` (1-byte bool)
-        "create:inferred_from_recipe"
-        | "create:shaper_swap"
-        | "create:filter_items_respect_nbt"
-        | "create:filter_items_blacklist"
-        | "create:track_extend_curve"
-        | "create:track_targeting_item_selected_direction"
-        | "create:schematic_deployed"
-        | "create:symmetry_wand_enable"
-        | "create:symmetry_wand_simulate" => {
-            let _ = sub.bool().ok()?;
-        }
-        // Create 6.0.x: `ByteBufCodecs.STRING_UTF8`
-        "create:schematic_owner"
-        | "create:schematic_file"
-        | "create:shopping_list_address"
-        | "create:package_address" => {
-            let _ = sub.string(32767).ok()?;
-        }
-        // Create 6.0.x: `BlockPos.STREAM_CODEC` (8-byte packed i64)
-        "create:belt_first_shaft"
-        | "create:shaper_brush_params"
-        | "create:track_targeting_item_selected_pos"
-        | "create:schematic_anchor" => {
-            let _ = sub.i64().ok()?;
-        }
-        // Create 6.0.x: `UUIDUtil.STREAM_CODEC` (16-byte UUID)
-        "create:toolbox_uuid" => {
-            let _ = sub.uuid().ok()?;
-        }
-        // Create 6.0.x: `ByteBufCodecs.COMPOUND_TAG` (network NBT compound)
-        "create:shaper_block_data"
-        | "create:minecart_contraption_data"
-        | "create:train_schedule"
-        | "create:clipboard_copied_values" => {
-            let _ = read_nbt_raw(&mut sub).ok()?;
-        }
-        // Create 6.0.x: `StreamCodec.unit(Unit.INSTANCE)` (0 bytes)
-        "create:sand_paper_jei" | "create:clipboard_read_only" => {}
-        // Sophisticated Core 1.21.1 (`ModCoreDataComponents`): `CustomData.STREAM_CODEC` (network NBT compound)
-        "sophisticatedcore:render_info_tag" => {
-            let _ = read_nbt_raw(&mut sub).ok()?;
-        }
-        // Sophisticated Core 1.21.1: `UUIDUtil.STREAM_CODEC` (16-byte UUID)
-        "sophisticatedcore:storage_uuid" => {
-            let _ = sub.uuid().ok()?;
-        }
-        // Sophisticated Core 1.21.1: `ByteBufCodecs.INT` (4-byte big-endian i32)
-        "sophisticatedcore:number_of_inventory_slots"
+        | "create:clipboard_previously_opened_page"
+        | "sophisticatedcore:number_of_inventory_slots"
         | "sophisticatedcore:number_of_upgrade_slots"
         | "sophisticatedcore:main_color"
         | "sophisticatedcore:accent_color"
@@ -905,26 +1041,38 @@ fn skip_builtin_modded_data_component(name: &str, rest: &[u8]) -> Option<usize> 
         | "sophisticatedcore:level"
         | "sophisticatedcore:levels_to_store"
         | "sophisticatedcore:levels_to_take"
-        | "sophisticatedcore:disc_slot_active" => {
+        | "sophisticatedcore:disc_slot_active"
+        | "sophisticatedbackpacks:sleeping_bag_color"
+        | "sophisticatedbackpacks:columns_taken"
+        | "sophisticatedbackpacks:tier_upgrade_source_columns"
+        | "sophisticatedbackpacks:tier_upgrade_source_inventory_slots"
+        | "sophisticatedbackpacks:tier_upgrade_source_upgrade_slots" => {
             let _ = sub.i32().ok()?;
         }
-        // Sophisticated Core 1.21.1: `ByteBufCodecs.VAR_LONG`
+        // `ByteBufCodecs.VAR_LONG`
         "sophisticatedcore:linked_storage_render_revision"
         | "sophisticatedcore:burn_time_finish"
         | "sophisticatedcore:cook_time_finish"
         | "sophisticatedcore:disc_finish_time" => {
             let _ = sub.varlong().ok()?;
         }
-        // Sophisticated Core 1.21.1: `ByteBufCodecs.FLOAT` (4-byte big-endian f32)
-        "sophisticatedcore:stored_xp" => {
+        // `ByteBufCodecs.FLOAT` (4-byte big-endian f32)
+        "sophisticatedcore:stored_xp"
+        | "sophisticatedbackpacks:loot_factor"
+        | "simulated:bounciness" => {
             let _ = sub.f32().ok()?;
         }
-        // Sophisticated Core 1.21.1: `ResourceLocation.STREAM_CODEC` (UTF-8 string)
-        "sophisticatedcore:recipe_id" => {
-            let _ = sub.string(32767).ok()?;
-        }
-        // Sophisticated Core 1.21.1: `ByteBufCodecs.BOOL` (1-byte bool)
-        "sophisticatedcore:linked_storage_primary_endpoint"
+        // `ByteBufCodecs.BOOL` (1-byte bool)
+        "create:inferred_from_recipe"
+        | "create:shaper_swap"
+        | "create:filter_items_respect_nbt"
+        | "create:filter_items_blacklist"
+        | "create:track_extend_curve"
+        | "create:track_targeting_item_selected_direction"
+        | "create:schematic_deployed"
+        | "create:symmetry_wand_enable"
+        | "create:symmetry_wand_simulate"
+        | "sophisticatedcore:linked_storage_primary_endpoint"
         | "sophisticatedcore:shift_click_into_storage"
         | "sophisticatedcore:refill_crafting_grid"
         | "sophisticatedcore:refill_input"
@@ -945,8 +1093,231 @@ fn skip_builtin_modded_data_component(name: &str, rest: &[u8]) -> Option<usize> 
         | "sophisticatedcore:shuffle"
         | "sophisticatedcore:match_all_effects"
         | "sophisticatedcore:match_effect_duration"
-        | "sophisticatedcore:match_effect_amplifier" => {
+        | "sophisticatedcore:match_effect_amplifier"
+        | "sophisticatedbackpacks:sleeping_key_interaction"
+        | "sophisticatedbackpacks:linked_mob_catcher"
+        | "sophisticatedbackpacks:filter_by_inventory"
+        | "sophisticatedbackpacks:should_swap_weapon" => {
             let _ = sub.bool().ok()?;
+        }
+        // `ByteBufCodecs.STRING_UTF8` / `ResourceLocation.STREAM_CODEC`
+        "create:schematic_owner"
+        | "create:schematic_file"
+        | "create:shopping_list_address"
+        | "create:package_address"
+        | "sophisticatedcore:recipe_id"
+        | "sophisticatedbackpacks:loot_table"
+        | "sophisticatedbackpacks:item_name"
+        | "sophisticatedbackpacks:template_location"
+        | "simulated:target" => {
+            let _ = sub.string(32767).ok()?;
+        }
+        // `BlockPos.STREAM_CODEC` (8-byte packed i64)
+        "create:belt_first_shaft"
+        | "create:shaper_brush_params"
+        | "create:track_targeting_item_selected_pos"
+        | "create:schematic_anchor"
+        | "simulated:rope_first_connection" => {
+            let _ = sub.i64().ok()?;
+        }
+        // `UUIDUtil.STREAM_CODEC` (16-byte UUID)
+        "create:toolbox_uuid"
+        | "sophisticatedcore:storage_uuid"
+        | "sophisticatedbackpacks:tier_upgrade_operation_id" => {
+            let _ = sub.uuid().ok()?;
+        }
+        // `COMPOUND_TAG`, `CustomData`, and `.persistent(CODEC)`-only (`fromCodecWithRegistries`)
+        "create:shaper_block_data"
+        | "create:minecart_contraption_data"
+        | "create:train_schedule"
+        | "create:clipboard_copied_values"
+        | "sophisticatedcore:render_info_tag"
+        | "aeronautics:levitating"
+        | "aeronautics:converter"
+        | "offroad:tire"
+        | "simulated:lodestone_compass_tracker"
+        | "simulated:compass_placer"
+        | "simulated:last_player_death_location" => {
+            let _ = read_nbt_raw(&mut sub).ok()?;
+        }
+        // `StreamCodec.unit(Unit.INSTANCE)` (0 bytes)
+        "create:sand_paper_jei" | "create:clipboard_read_only" => {}
+        // `ItemContainerContents.STREAM_CODEC`
+        "create:filter_items"
+        | "create:linked_controller_items"
+        | "create:package_contents"
+        | "sophisticatedcore:cooking_inventory"
+        | "sophisticatedcore:lenient_container" => {
+            skip_item_container_contents_767(&mut sub, remap, registry, depth)?;
+        }
+        // Single optional `ItemStack`
+        "create:sand_paper_polishing"
+        | "sophisticatedcore:input_item"
+        | "sophisticatedcore:result_item" => {
+            skip_optional_item_stack_767(&mut sub, remap, registry, depth)?;
+        }
+        // Create 6.0.x structured components
+        "create:clipboard_content" => {
+            let _clipboard_type = sub.varint().ok()?;
+            skip_clipboard_pages_767(&mut sub, remap, registry, depth)?;
+            let _read_only = sub.bool().ok()?;
+            let _previously_opened_page = sub.varint().ok()?;
+            if sub.bool().ok()? {
+                let _copied = read_nbt_raw(&mut sub).ok()?;
+            }
+        }
+        "create:clipboard_pages" => {
+            skip_clipboard_pages_767(&mut sub, remap, registry, depth)?;
+        }
+        "create:attribute_filter_matched_attributes" => {
+            let n = sub.count(4096).ok()?;
+            if n != 0 {
+                return None;
+            }
+        }
+        "create:track_connecting_from" => {
+            let _pos = sub.i64().ok()?;
+            let _vecs = sub.bytes(72).ok()?;
+        }
+        "create:track_targeting_item_bezier" => {
+            let _pos = sub.i64().ok()?;
+            let _segment = sub.i32().ok()?;
+        }
+        "create:schematic_bounds" => {
+            let _vec3i = sub.bytes(12).ok()?;
+        }
+        "create:toolbox_inventory" => {
+            let map_len = sub.count(256).ok()?;
+            for _ in 0..map_len {
+                let _slot = sub.i32().ok()?;
+                skip_optional_item_stack_767(&mut sub, remap, registry, depth)?;
+            }
+            let _size = sub.i32().ok()?;
+            let filter_len = sub.count(256).ok()?;
+            for _ in 0..filter_len {
+                skip_optional_item_stack_767(&mut sub, remap, registry, depth)?;
+            }
+        }
+        "create:sequenced_assembly" => {
+            let _id = sub.string(32767).ok()?;
+            let _step = sub.i32().ok()?;
+            let _progress = sub.f32().ok()?;
+        }
+        "create:symmetry_wand" => {
+            let _orientation = sub.i32().ok()?;
+            let _pos = sub.bytes(24).ok()?;
+            let _type_name = sub.string(32767).ok()?;
+            let _enable = sub.bool().ok()?;
+        }
+        "create:schematicannon_options" => {
+            let _replace_mode = sub.i32().ok()?;
+            let _skip_missing = sub.bool().ok()?;
+            let _replace_block_entities = sub.bool().ok()?;
+        }
+        "create:package_order_context" => {
+            skip_package_order_with_crafts_767(&mut sub, remap, registry, depth)?;
+        }
+        "create:package_order_data" => {
+            let _order_id = sub.i32().ok()?;
+            let _link_index = sub.i32().ok()?;
+            let _is_final = sub.bool().ok()?;
+            let _fragment_index = sub.i32().ok()?;
+            let _is_final_fragment = sub.bool().ok()?;
+            if sub.bool().ok()? {
+                skip_package_order_with_crafts_767(&mut sub, remap, registry, depth)?;
+            }
+        }
+        "create:auto_request_data" => {
+            skip_package_order_with_crafts_767(&mut sub, remap, registry, depth)?;
+            let _encoded_address = sub.string(32767).ok()?;
+            let _target_pos = sub.i64().ok()?;
+            let _target_dim = sub.string(32767).ok()?;
+            let _is_valid = sub.bool().ok()?;
+        }
+        "create:shopping_list" => {
+            let n = sub.count(4096).ok()?;
+            for _ in 0..n {
+                let _amount = sub.i32().ok()?;
+                let _pos = sub.i64().ok()?;
+            }
+            let _shop_owner = sub.uuid().ok()?;
+            let _shop_network = sub.uuid().ok()?;
+        }
+        "create:click_to_link_data" => {
+            let _pos = sub.i64().ok()?;
+            let _dim = sub.string(32767).ok()?;
+        }
+        // Sophisticated Core 1.21.1 structured components
+        "sophisticatedcore:fluid_contents" => {
+            skip_optional_fluid_stack_767(&mut sub, remap, registry, depth)?;
+        }
+        "sophisticatedcore:fluid_filters" => {
+            let n = sub.count(256).ok()?;
+            for _ in 0..n {
+                skip_optional_fluid_stack_767(&mut sub, remap, registry, depth)?;
+            }
+        }
+        "sophisticatedcore:linked_storage_endpoint" => {
+            let _network = sub.uuid().ok()?;
+            let _endpoint = sub.uuid().ok()?;
+        }
+        "sophisticatedcore:ender_linker_target" => {
+            let _uuid = sub.uuid().ok()?;
+            let _name = read_nbt_raw(&mut sub).ok()?;
+        }
+        "sophisticatedcore:ender_link_pending_craft" => {
+            let _plan = sub.string(32767).ok()?;
+            if sub.bool().ok()? {
+                let _target = sub.uuid().ok()?;
+            }
+        }
+        "sophisticatedcore:filter_attributes"
+        | "sophisticatedcore:input_filter_attributes"
+        | "sophisticatedcore:fuel_filter_attributes" => {
+            // `StreamCodecHelper.ofCollection` uses 4-byte big-endian i32 length.
+            let tag_n = skip_i32_len(&mut sub, 4096)?;
+            for _ in 0..tag_n {
+                let _tag = sub.string(32767).ok()?;
+            }
+            let _match_all_tags = sub.bool().ok()?;
+            let _ignore_durability = sub.bool().ok()?;
+            let _ignore_mod_id = sub.bool().ok()?;
+            let _primary_match = sub.varint().ok()?;
+            let _is_allow_list = sub.bool().ok()?;
+            skip_item_container_contents_767(&mut sub, remap, registry, depth)?;
+            let _match_components = sub.bool().ok()?;
+            let _match_any_tag = sub.bool().ok()?;
+        }
+        "sophisticatedcore:alchemy_filter_attributes" => {
+            let n = sub.count(256).ok()?;
+            for _ in 0..n {
+                skip_optional_item_stack_767(&mut sub, remap, registry, depth)?;
+                let _condition = sub.varint().ok()?;
+                let _value = sub.f32().ok()?;
+            }
+        }
+        "sophisticatedcore:recipes_used" => {
+            let n = sub.count(4096).ok()?;
+            for _ in 0..n {
+                let _recipe = sub.string(32767).ok()?;
+                let _count = sub.i32().ok()?;
+            }
+        }
+        // Sophisticated Backpacks 1.21.1 structured components
+        "sophisticatedbackpacks:sleeping_bag_deployment" => {
+            let _dim = sub.string(32767).ok()?;
+            let _pos = sub.i64().ok()?;
+            let _head_pos = sub.i64().ok()?;
+            let _facing = sub.varint().ok()?;
+            let _bag_uuid = sub.uuid().ok()?;
+        }
+        "sophisticatedbackpacks:target_slots" => {
+            // `StreamCodecHelper.ofMap` uses 4-byte big-endian i32 length.
+            let n = skip_i32_len(&mut sub, 4096)?;
+            for _ in 0..n {
+                let _filter_slot = sub.i32().ok()?;
+                let _target_slot = sub.varint().ok()?;
+            }
         }
         _ => return None,
     }
@@ -977,7 +1348,9 @@ fn translate_added_component_767_to_777(
                 return Ok(true);
             }
         }
-        if let Some(consumed) = skip_builtin_modded_data_component(&name, r.rest()) {
+        if let Some(consumed) =
+            skip_builtin_modded_data_component(&name, r.rest(), remap, registry, depth)
+        {
             if consumed <= r.remaining() {
                 let _ = r.bytes(consumed)?;
                 return Ok(true);
@@ -3324,6 +3697,198 @@ mod tests {
 
         let mut r1 = Reader::new(&out1.data);
         assert_eq!(r1.varint().unwrap(), 2); // count preserved on subsequent slot
+    }
+
+    #[test]
+    fn skips_structured_modded_data_components_preserving_alignment() {
+        let mut remap = RemapTable::new();
+        let comps = [
+            (162, "create:clipboard_content"),
+            (163, "create:filter_items"),
+            (164, "create:toolbox_inventory"),
+            (165, "create:package_order_data"),
+            (166, "sophisticatedcore:filter_attributes"),
+            (167, "sophisticatedcore:fluid_contents"),
+            (168, "sophisticatedbackpacks:target_slots"),
+            (169, "sophisticatedbackpacks:sleeping_bag_deployment"),
+            (170, "aeronautics:levitating"),
+            (171, "simulated:bounciness"),
+            (172, "simulated:target"),
+            (173, "create:clipboard_type"),
+            (174, "sophisticatedcore:ender_link_pending_craft"),
+        ];
+        for (id, name) in comps {
+            remap.record_data_component_type(id, name.to_string());
+        }
+        let reg = BridgeRegistry::default();
+
+        let mut src = Writer::new();
+        // Slot 0 with all 13 modded components + vanilla damage=9
+        src.varint(1); // count
+        src.varint(1); // minecraft:stone
+        src.varint(14); // added
+        src.varint(0); // removed
+
+        // 162: create:clipboard_content (ClipboardType + pages + readOnly + prevPage + opt NBT)
+        src.varint(162);
+        src.varint(1); // WRITTEN
+        src.varint(1); // 1 page
+        src.varint(1); // 1 entry
+        src.bool(true); // checked
+        src.u8(8); // TAG_String "Hello"
+        src.u16(5);
+        src.bytes(b"Hello");
+        // icon ItemStack (non-empty stone with nested bounciness!)
+        src.varint(1);
+        src.varint(1);
+        src.varint(1);
+        src.varint(0);
+        src.varint(171);
+        src.f32(0.5);
+        src.i32(4); // itemAmount
+        src.bool(false); // readOnly
+        src.varint(0); // prevPage
+        src.bool(true); // has copiedValues
+        src.u8(10); // TAG_Compound {}
+        src.u8(0);
+
+        // 163: create:filter_items (ItemContainerContents: 2 slots, 1 empty + 1 stone)
+        src.varint(163);
+        src.varint(2);
+        src.varint(0);
+        src.varint(3);
+        src.varint(1);
+        src.varint(0);
+        src.varint(0);
+
+        // 164: create:toolbox_inventory (map + size + filter list)
+        src.varint(164);
+        src.varint(1); // 1 map entry
+        src.i32(0); // slot 0
+        src.varint(2); // count 2
+        src.varint(1); // stone
+        src.varint(0);
+        src.varint(0);
+        src.i32(8); // size
+        src.varint(1); // 1 filter
+        src.varint(0); // empty
+
+        // 165: create:package_order_data (with PackageOrderWithCrafts)
+        src.varint(165);
+        src.i32(1); // orderId
+        src.i32(2); // linkIndex
+        src.bool(true); // isFinal
+        src.i32(0); // fragmentIndex
+        src.bool(true); // isFinalFragment
+        src.bool(true); // has orderContext
+        src.varint(1); // 1 BigItemStack
+        src.varint(1); // stack count
+        src.varint(1); // stone
+        src.varint(0);
+        src.varint(0);
+        src.varint(64); // big count
+        src.varint(1); // 1 craft
+        src.varint(0); // empty craft pattern
+        src.varint(2); // craft count
+
+        // 166: sophisticatedcore:filter_attributes (4-byte i32 collection len!)
+        src.varint(166);
+        src.i32(1); // 1 tag
+        src.string("minecraft:logs");
+        src.bool(false);
+        src.bool(true);
+        src.bool(false);
+        src.varint(0); // PrimaryMatch::ITEM
+        src.bool(true);
+        src.varint(1); // ItemContainerContents len 1
+        src.varint(0); // empty slot
+        src.bool(false);
+        src.bool(true);
+
+        // 167: sophisticatedcore:fluid_contents (non-empty FluidStack with nested patch)
+        src.varint(167);
+        src.varint(1000); // amount
+        src.varint(1); // fluid id
+        src.varint(1); // 1 added component on fluid
+        src.varint(0); // 0 removed
+        src.varint(171); // simulated:bounciness
+        src.f32(1.0);
+
+        // 168: sophisticatedbackpacks:target_slots (4-byte i32 map len!)
+        src.varint(168);
+        src.i32(2); // 2 entries
+        src.i32(0);
+        src.varint(1); // MAIN_HAND
+        src.i32(1);
+        src.varint(3); // TOOLBAR_1
+
+        // 169: sophisticatedbackpacks:sleeping_bag_deployment
+        src.varint(169);
+        src.string("minecraft:overworld");
+        src.i64(42);
+        src.i64(43);
+        src.varint(2);
+        src.uuid(0xAABB_CCDD_EEFF_0011_2233_4455_6677_8899);
+
+        // 170: aeronautics:levitating (rootless NBT tag)
+        src.varint(170);
+        src.u8(10);
+        src.u8(0);
+
+        // 171: simulated:bounciness (f32)
+        src.varint(171);
+        src.f32(0.75);
+
+        // 172: simulated:target (string)
+        src.varint(172);
+        src.string("simulated:origin");
+
+        // 173: create:clipboard_type (VarInt enum)
+        src.varint(173);
+        src.varint(2);
+
+        // 174: sophisticatedcore:ender_link_pending_craft (string + opt UUID)
+        src.varint(174);
+        src.string("create_primary");
+        src.bool(true);
+        src.uuid(0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00);
+
+        // 3: vanilla minecraft:damage = 9
+        src.varint(3);
+        src.varint(9);
+
+        // Slot 1: stone x5 (must decode identically after skipping all 13 modded components)
+        src.varint(5);
+        src.varint(1);
+        src.varint(0);
+        src.varint(0);
+
+        let mut r = Reader::new(&src.data);
+        let mut out0 = Writer::new();
+        let meta0 = translate_slot_767_to_777_with_meta(&mut r, &mut out0, &remap, &reg).unwrap();
+        assert!(meta0.synced, "slot 0 must stay synced across all structured modded components");
+        assert_eq!(meta0.raw_777, out0.data);
+
+        let mut out1 = Writer::new();
+        let meta1 = translate_slot_767_to_777_with_meta(&mut r, &mut out1, &remap, &reg).unwrap();
+        assert!(meta1.synced);
+        assert_eq!(r.remaining(), 0);
+
+        let mut r0 = Reader::new(&out0.data);
+        assert_eq!(r0.varint().unwrap(), 1);
+        let _ = r0.varint().unwrap();
+        assert_eq!(r0.varint().unwrap(), 1); // only damage survived
+        assert_eq!(r0.varint().unwrap(), 0);
+        assert_eq!(r0.varint().unwrap(), id_777::DAMAGE);
+        assert_eq!(r0.varint().unwrap(), 9);
+        assert_eq!(r0.remaining(), 0);
+
+        let mut r1 = Reader::new(&out1.data);
+        assert_eq!(r1.varint().unwrap(), 5);
+        let _ = r1.varint().unwrap();
+        assert_eq!(r1.varint().unwrap(), 0);
+        assert_eq!(r1.varint().unwrap(), 0);
+        assert_eq!(r1.remaining(), 0);
     }
 
 }

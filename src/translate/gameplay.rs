@@ -547,17 +547,22 @@ pub fn translate_place_recipe_777_to_767(
 
 /// Translate `ServerboundSetCreativeModeSlotPacket` (`777: 57 -> 767: 0x32`).
 ///
-/// Both versions start with `slot: i16`, followed by `DelimitedSlot` (`777`) converted back
-/// to an optional `ItemStack` (`767`) via [`item::translate_delimited_slot_777_to_767`].
+/// Both versions start with `slot: i16`, followed by `DelimitedSlot` (`777`). Moves/splits of
+/// cached modded items are resolved strictly by component fingerprint via `containers` so real
+/// `767` IDs and modded components are preserved instead of overwritten by placeholders.
 pub fn translate_set_creative_mode_slot_777_to_767(
     payload: &[u8],
+    containers: &mut containers::ContainerShadowCache,
     remap: &RemapTable,
     registry: &BridgeRegistry,
 ) -> WireResult<Vec<u8>> {
     let mut r = Reader::new(payload);
-    let mut w = Writer::with_capacity(payload.len() + 4);
-    w.i16(r.i16()?); // slot
-    item::translate_delimited_slot_777_to_767(&mut r, &mut w, remap, registry)?;
+    let slot = r.i16()?;
+    let parsed = item::parse_delimited_slot_777_to_767(&mut r, remap, registry)?;
+    let raw_767 = containers.resolve_and_apply_creative_slot(slot, parsed);
+    let mut w = Writer::with_capacity(raw_767.len() + 2);
+    w.i16(slot);
+    w.bytes(&raw_767);
     Ok(w.data)
 }
 
@@ -718,6 +723,19 @@ fn skip_builtin_modded_command_arg(parser_name: &str, rest: &[u8]) -> Option<usi
         "neoforge:modid" => Some(0),
         // `NeoForgePonder.CONFIG_PATH_ARGUMENT_TYPE` (`SingletonArgumentInfo<ConfigPathArgument>`): 0 bytes.
         "ponder:config_path" => Some(0),
+        // `SingletonArgumentInfo` parsers (0 property bytes):
+        "sable:vec3_absolute"
+        | "sophisticatedbackpacks:backpack_uuid"
+        | "sophisticatedbackpacks:player_name"
+        | "sophisticatedbackpacks:template_name"
+        | "sophisticatedbackpacks:backpack_item"
+        | "sophisticatedbackpacks:backpack_upgrade_item" => Some(0),
+        // `SubLevelArgumentType.Info`: writes 1-byte bitflags (`single` / `playersOnly`).
+        "sable:sub_level" => {
+            let mut sub = Reader::new(rest);
+            let _ = sub.u8().ok()?;
+            Some(rest.len() - sub.remaining())
+        }
         // `NeoForgeMod.ENUM_COMMAND_ARGUMENT_TYPE` (`EnumArgument.Info`): writes enum class name UTF string.
         "neoforge:enum" => {
             let mut sub = Reader::new(rest);
@@ -1424,10 +1442,13 @@ mod tests {
 
         // SetCreativeModeSlot with empty DelimitedSlot
         let registry = BridgeRegistry::new();
+        let mut cache = containers::ContainerShadowCache::new();
         let mut cw = Writer::new();
         cw.i16(36);
         cw.varint(0); // empty slot
-        let c_out = translate_set_creative_mode_slot_777_to_767(&cw.data, &remap, &registry).unwrap();
+        let c_out =
+            translate_set_creative_mode_slot_777_to_767(&cw.data, &mut cache, &remap, &registry)
+                .unwrap();
         let mut cr = Reader::new(&c_out);
         assert_eq!(cr.i16().unwrap(), 36);
         assert_eq!(cr.varint().unwrap(), 0);
@@ -2061,6 +2082,177 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 0);
         assert_eq!(r.string(64).unwrap(), "after");
         // Root index
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn creative_mode_slot_preserves_cached_modded_item_and_keeps_vanilla_placeholder_vanilla() {
+        let mut remap = RemapTable::new();
+        remap.record_item(2100, "create:copper_backtank".into());
+        let magenta_777 =
+            crate::vanilla_registries::vanilla_item_name_to_777("minecraft:magenta_concrete")
+                .unwrap();
+        let magenta_767 = remap
+            .remap_item_777_to_767(magenta_777)
+            .expect("vanilla magenta_concrete");
+        let mut reg = BridgeRegistry::new();
+        reg.register_extended_item_mapper(
+            "create".into(),
+            std::sync::Arc::new(move |id| {
+                Some(crate::api::MappedItem::new(magenta_777).with_lore(vec![id.to_owned()]))
+            }),
+        );
+
+        let mut cache = containers::ContainerShadowCache::new();
+        // Server sends create:copper_backtank x1 in slot 36.
+        let mut s2c = Writer::new();
+        s2c.i8(0);
+        s2c.varint(1);
+        s2c.i16(36);
+        s2c.varint(1);
+        s2c.varint(2100);
+        s2c.varint(0);
+        s2c.varint(0);
+        let (_, slot_777_pkt) =
+            containers::translate_container_set_slot_767_to_777(&s2c.data, &mut cache, &remap, &reg)
+                .unwrap()
+                .expect("window 0 forwards");
+
+        // Extract encoded 777 components from slot_777_pkt to build exact DelimitedSlot.
+        let mut lr = Reader::new(&slot_777_pkt);
+        let _w = lr.varint().unwrap();
+        let _st = lr.varint().unwrap();
+        let _sl = lr.i16().unwrap();
+        let _cnt = lr.varint().unwrap();
+        let id_777 = lr.varint().unwrap();
+        assert_eq!(id_777, magenta_777);
+        let add_n = lr.varint().unwrap();
+        let rem_n = lr.varint().unwrap();
+        assert_eq!(rem_n, 0);
+        let mut delimited_comps: Vec<(i32, Vec<u8>)> = Vec::new();
+        for _ in 0..add_n {
+            let cid = lr.varint().unwrap();
+            let start = lr.position();
+            if cid == crate::translate::item::id_777::LORE {
+                let ln = lr.varint().unwrap();
+                for _ in 0..ln {
+                    let _ = crate::wire::read_nbt_raw(&mut lr).unwrap();
+                }
+            } else {
+                let _ = crate::wire::read_nbt_raw(&mut lr).unwrap();
+            }
+            delimited_comps.push((cid, slot_777_pkt[start..lr.position()].to_vec()));
+        }
+
+        let write_delimited = |w: &mut Writer, slot: i16, count: i32, entries: &[(i32, Vec<u8>)]| {
+            w.i16(slot);
+            w.varint(count);
+            w.varint(magenta_777);
+            w.varint(entries.len() as i32);
+            w.varint(0);
+            for (cid, bytes) in entries {
+                w.varint(*cid);
+                w.varint(bytes.len() as i32);
+                w.bytes(bytes);
+            }
+        };
+
+        // Step 1: Clear slot 36 (picked up in Creative) -> remembers copper_backtank in recent_removed_slots.
+        let mut clear36 = Writer::new();
+        clear36.i16(36);
+        clear36.varint(0);
+        let c_out =
+            translate_set_creative_mode_slot_777_to_767(&clear36.data, &mut cache, &remap, &reg)
+                .unwrap();
+        assert_eq!(c_out, vec![0, 36, 0]);
+
+        // Step 2: Place placeholder back into slot 37 with count 2 -> must resolve to create:copper_backtank x2!
+        let mut place37 = Writer::new();
+        write_delimited(&mut place37, 37, 2, &delimited_comps);
+        let p_out =
+            translate_set_creative_mode_slot_777_to_767(&place37.data, &mut cache, &remap, &reg)
+                .unwrap();
+        let mut pr = Reader::new(&p_out);
+        assert_eq!(pr.i16().unwrap(), 37);
+        assert_eq!(pr.varint().unwrap(), 2);
+        assert_eq!(pr.varint().unwrap(), 2100); // preserved modded ID!
+        assert_eq!(pr.varint().unwrap(), 0);
+        assert_eq!(pr.varint().unwrap(), 0);
+        assert_eq!(pr.remaining(), 0);
+
+        // Step 3: Spawn fresh vanilla magenta_concrete (empty patch) in slot 38 -> must stay vanilla!
+        let mut vanilla38 = Writer::new();
+        write_delimited(&mut vanilla38, 38, 16, &[]);
+        let v_out =
+            translate_set_creative_mode_slot_777_to_767(&vanilla38.data, &mut cache, &remap, &reg)
+                .unwrap();
+        let mut vr = Reader::new(&v_out);
+        assert_eq!(vr.i16().unwrap(), 38);
+        assert_eq!(vr.varint().unwrap(), 16);
+        assert_eq!(vr.varint().unwrap(), magenta_767);
+        assert_eq!(vr.varint().unwrap(), 0);
+        assert_eq!(vr.varint().unwrap(), 0);
+        assert_eq!(vr.remaining(), 0);
+    }
+
+    #[test]
+    fn skips_sable_and_sophisticatedbackpacks_command_arg_parsers() {
+        let mut remap = RemapTable::new();
+        remap.record_command_argument_type(56, "sable:sub_level".to_string());
+        remap.record_command_argument_type(57, "sable:vec3_absolute".to_string());
+        remap.record_command_argument_type(58, "sophisticatedbackpacks:backpack_uuid".to_string());
+        let reg = BridgeRegistry::default();
+
+        let mut w = Writer::new();
+        w.varint(5);
+        // Node 0: root
+        w.u8(0x00);
+        w.varint(4);
+        w.varint(1);
+        w.varint(2);
+        w.varint(3);
+        w.varint(4);
+        // Node 1: sable:sub_level (1-byte bitflags)
+        w.u8(0x02);
+        w.varint(0);
+        w.string("sub");
+        w.varint(56);
+        w.u8(0x01);
+        // Node 2: sable:vec3_absolute (0 bytes)
+        w.u8(0x02);
+        w.varint(0);
+        w.string("pos");
+        w.varint(57);
+        // Node 3: sophisticatedbackpacks:backpack_uuid (0 bytes)
+        w.u8(0x02);
+        w.varint(0);
+        w.string("uuid");
+        w.varint(58);
+        // Node 4: literal("after")
+        w.u8(0x01);
+        w.varint(0);
+        w.string("after");
+        w.varint(0); // root index
+
+        let out = translate_commands_767_to_777(&w.data, &remap, &reg).unwrap();
+        let mut r = Reader::new(&out);
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.u8().unwrap(), 0x00);
+        assert_eq!(r.varint().unwrap(), 4);
+        for expected_child in [1, 2, 3, 4] {
+            assert_eq!(r.varint().unwrap(), expected_child);
+        }
+        for name in ["sub", "pos", "uuid"] {
+            assert_eq!(r.u8().unwrap(), 0x02);
+            assert_eq!(r.varint().unwrap(), 0);
+            assert_eq!(r.string(64).unwrap(), name);
+            assert_eq!(r.varint().unwrap(), 5);
+            assert_eq!(r.varint().unwrap(), 0);
+        }
+        assert_eq!(r.u8().unwrap(), 0x01);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.string(64).unwrap(), "after");
         assert_eq!(r.varint().unwrap(), 0);
         assert_eq!(r.remaining(), 0);
     }
